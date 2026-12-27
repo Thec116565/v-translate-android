@@ -20,8 +20,7 @@ import java.util.concurrent.ConcurrentHashMap
  * - 5-line Sliding Context Window for accurate pronouns & natural Vietnamese dubbing
  * - 1-Hop Inline Audio (WAV -> Translated JSON) and Text Translation
  *
- * Updated: translateSubtitleText now uses free Google Translate endpoint
- * (no API key, no Gemini quota 429 for OCR subtitle mode).
+ * OCR subtitle translation uses free Google Translate endpoints (no API key, no 429).
  */
 class GeminiPoolClient {
 
@@ -30,6 +29,8 @@ class GeminiPoolClient {
     private val cooldownMap = ConcurrentHashMap<String, Long>() // "key|model" -> readyAtEpochMs
     private val slidingContext = ArrayDeque<Pair<String, String>>()
     private val translationCache = LruCache<String, String>(300)
+
+    private val googleThrottleLock = Any()
     private var lastGoogleRequestAt = 0L
 
     @Synchronized
@@ -124,7 +125,6 @@ class GeminiPoolClient {
         }
     }
 
-    @Synchronized
     fun translateSubtitleText(sourceText: String, cfg: LiveConfig): Result<String> {
         val text = sourceText.trim()
         if (text.isEmpty()) return Result.success("")
@@ -137,24 +137,24 @@ class GeminiPoolClient {
             return Result.success(cached)
         }
 
-        throttleGoogle()
+        throttleGoogle(250L)
 
-        var translated = requestGoogleTranslate(text, src, dst, variant = 1)
-        if (translated.isNullOrBlank()) {
-            sleepQuietly(450L)
-            translated = requestGoogleTranslate(text, src, dst, variant = 2)
-        }
-        if (translated.isNullOrBlank()) {
-            sleepQuietly(700L)
-            translated = requestGoogleTranslate(text, src, dst, variant = 1)
+        var translated: String? = null
+        for (variant in intArrayOf(1, 2, 3)) {
+            val candidate = requestGoogleTranslate(text, src, dst, variant)
+            if (isValidTranslation(text, candidate, dst)) {
+                translated = candidate
+                break
+            }
+            if (variant < 3) sleepQuietly(150L)
         }
 
-        return if (!translated.isNullOrBlank()) {
+        return if (translated != null) {
             appendContext(text, translated)
             translationCache.put(cacheKey, translated)
             Result.success(translated)
         } else {
-            Result.failure(RuntimeException("Google Translate tạm thời không phản hồi. Kiểm tra mạng rồi thử lại."))
+            Result.failure(RuntimeException("Google Translate không phản hồi. Thử Wi-Fi hoặc đổi mạng 4G."))
         }
     }
 
@@ -212,31 +212,50 @@ class GeminiPoolClient {
     }
 
     private fun normalizeSourceLang(lang: String): String {
-        return when (lang.trim().lowercase()) {
-            "", "auto" -> "auto"
-            "zh", "zh-cn", "zh-hans", "zh_cn", "chinese", "trung", "tiếng trung", "tieng trung" -> "zh-CN"
-            "zh-tw", "zh-hk", "zh-hant" -> "zh-TW"
-            "en", "english" -> "en"
-            "ko", "korean" -> "ko"
-            "ja", "japanese" -> "ja"
-            else -> lang.trim()
+        val l = lang.trim().lowercase()
+        return when {
+            l.isEmpty() || l.contains("auto") || l.contains("tự động") || l.contains("tu dong") -> "auto"
+            l.contains("zh-tw") || l.contains("zh-hk") || l.contains("zh-hant") ||
+                l.contains("phồn") || l.contains("phon") || l.contains("truyền thống") ||
+                l.contains("truyen thong") || l.contains("traditional") -> "zh-TW"
+            l.contains("zh") || l.contains("chinese") || l.contains("trung") ||
+                l.contains("中文") || l.contains("hán tự") -> "zh-CN"
+            l.contains("japanese") || l.contains("nhật") || l.contains("nhat") ||
+                l == "ja" || l.startsWith("ja-") -> "ja"
+            l.contains("korean") || l.contains("hàn") || l.contains("han quoc") ||
+                l == "ko" || l.startsWith("ko-") -> "ko"
+            l.contains("english") || l.contains("tiếng anh") || l.contains("tieng anh") ||
+                l == "en" || l.startsWith("en-") -> "en"
+            else -> "auto"
         }
     }
 
     private fun normalizeTargetLang(lang: String): String {
-        return when (lang.trim().lowercase()) {
-            "", "vi", "vi-vn", "vi_vn", "vietnamese", "tiếng việt", "tieng viet" -> "vi"
-            "en", "english" -> "en"
-            "zh", "zh-cn" -> "zh-CN"
-            else -> lang.trim()
+        val l = lang.trim().lowercase()
+        return when {
+            l.contains("việt") || l.contains("viet") || l == "vi" ||
+                l.startsWith("vi-") || l.contains("vn") -> "vi"
+            l.contains("zh-tw") || l.contains("zh-hk") || l.contains("zh-hant") ||
+                l.contains("phồn") || l.contains("traditional") -> "zh-TW"
+            l.contains("zh") || l.contains("chinese") || l.contains("trung") ||
+                l.contains("中文") -> "zh-CN"
+            l.contains("japanese") || l.contains("nhật") ||
+                l == "ja" || l.startsWith("ja-") -> "ja"
+            l.contains("korean") || l.contains("hàn") ||
+                l == "ko" || l.startsWith("ko-") -> "ko"
+            l.contains("english") || l.contains("tiếng anh") || l.contains("tieng anh") ||
+                l == "en" || l.startsWith("en-") -> "en"
+            else -> "vi"
         }
     }
 
-    private fun throttleGoogle(minIntervalMs: Long = 300L) {
-        val now = System.currentTimeMillis()
-        val wait = minIntervalMs - (now - lastGoogleRequestAt)
-        if (wait > 0) sleepQuietly(wait)
-        lastGoogleRequestAt = System.currentTimeMillis()
+    private fun throttleGoogle(minIntervalMs: Long = 250L) {
+        synchronized(googleThrottleLock) {
+            val now = System.currentTimeMillis()
+            val wait = minIntervalMs - (now - lastGoogleRequestAt)
+            if (wait > 0) sleepQuietly(wait)
+            lastGoogleRequestAt = System.currentTimeMillis()
+        }
     }
 
     private fun sleepQuietly(ms: Long) {
@@ -247,14 +266,25 @@ class GeminiPoolClient {
         }
     }
 
+    private fun isValidTranslation(source: String, translated: String?, dst: String): Boolean {
+        if (translated.isNullOrBlank()) return false
+        if (dst == "vi" && translated.trim() == source.trim() &&
+            source.any { it.code in 0x4E00..0x9FFF }
+        ) {
+            return false
+        }
+        return true
+    }
+
     private fun requestGoogleTranslate(
         text: String,
         src: String,
         dst: String,
         variant: Int
     ): String? {
-        val encoded = URLEncoder.encode(text, "UTF-8")
+        val encoded = URLEncoder.encode(text, "UTF-8").replace("+", "%20")
         val urlStr = when (variant) {
+            1 -> "https://translate.google.com/translate_a/single?client=gtx&sl=$src&tl=$dst&dt=t&q=$encoded"
             2 -> "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=$src&tl=$dst&q=$encoded"
             else -> "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$src&tl=$dst&dt=t&q=$encoded"
         }
@@ -263,15 +293,23 @@ class GeminiPoolClient {
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 6_000
-                readTimeout = 10_000
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36")
-                setRequestProperty("Accept", "application/json")
+                connectTimeout = 3_500
+                readTimeout = 6_000
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+                )
+                setRequestProperty("Accept", "application/json,text/plain,*/*")
+                setRequestProperty("Referer", "https://translate.google.com/")
             }
             val code = conn.responseCode
             if (code !in 200..299) return null
-            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-            if (variant == 2) parseGoogleVariant2(body) else parseGoogleVariant1(body)
+            val body = BufferedReader(
+                InputStreamReader(conn.inputStream, Charsets.UTF_8)
+            ).use { it.readText() }
+
+            if (variant == 2) parseGoogleDict(body) else parseGoogleSingle(body)
         } catch (_: Exception) {
             null
         } finally {
@@ -279,15 +317,49 @@ class GeminiPoolClient {
         }
     }
 
-    private fun parseGoogleVariant1(body: String): String? {
+    private fun parseGoogleSingle(body: String): String? {
         return try {
             val root = JSONArray(body)
             val segments = root.optJSONArray(0) ?: return null
             val sb = StringBuilder()
             for (i in 0 until segments.length()) {
                 val seg = segments.optJSONArray(i) ?: continue
-                if (!seg.isNull(0)) {
-                    sb.append(seg.optString(0, ""))
+                val txt = seg.optString(0, "")
+                if (txt.isNotEmpty()) sb.append(txt)
+            }
+            sb.toString().trim().ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseGoogleDict(body: String): String? {
+        return try {
+            val trimmed = body.trim()
+            if (trimmed.startsWith("{")) {
+                val obj = JSONObject(trimmed)
+                val sentences = obj.optJSONArray("sentences") ?: return null
+                val sb = StringBuilder()
+                for (i in 0 until sentences.length()) {
+                    val s = sentences.optJSONObject(i) ?: continue
+                    sb.append(s.optString("trans", ""))
+                }
+                return sb.toString().trim().ifEmpty { null }
+            }
+
+            val root = JSONArray(trimmed)
+            val sb = StringBuilder()
+            for (i in 0 until root.length()) {
+                when (val item = root.opt(i)) {
+                    is String -> sb.append(item)
+                    is JSONArray -> {
+                        val first = item.opt(0)
+                        if (first is String) {
+                            sb.append(first)
+                        } else {
+                            sb.append(extractFirstString(first))
+                        }
+                    }
                 }
             }
             sb.toString().trim().ifEmpty { null }
@@ -296,28 +368,12 @@ class GeminiPoolClient {
         }
     }
 
-    private fun parseGoogleVariant2(body: String): String? {
-        return try {
-            val root = JSONArray(body)
-            val sb = StringBuilder()
-            for (i in 0 until root.length()) {
-                when (val item = root.get(i)) {
-                    is JSONArray -> {
-                        if (item.length() > 0 && !item.isNull(0)) {
-                            val first = item.get(0)
-                            if (first is JSONArray && first.length() > 0 && !first.isNull(0)) {
-                                sb.append(first.optString(0, ""))
-                            } else if (first is String) {
-                                sb.append(first)
-                            }
-                        }
-                    }
-                    is String -> sb.append(item)
-                }
-            }
-            sb.toString().trim().ifEmpty { null }
-        } catch (_: Exception) {
-            null
+    private fun extractFirstString(node: Any?): String {
+        return when (node) {
+            is String -> node
+            is JSONArray -> if (node.length() == 0) "" else extractFirstString(node.opt(0))
+            is JSONObject -> node.optString("trans", "").ifEmpty { node.optString("translation", "") }
+            else -> ""
         }
     }
 
