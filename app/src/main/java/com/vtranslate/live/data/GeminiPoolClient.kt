@@ -1,6 +1,7 @@
 package com.vtranslate.live.data
 
 import android.util.Base64
+import android.util.LruCache
 import com.vtranslate.live.domain.LiveConfig
 import org.json.JSONArray
 import org.json.JSONObject
@@ -9,6 +10,7 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 
@@ -17,6 +19,9 @@ import java.util.concurrent.ConcurrentHashMap
  * - Automatic multi-key and Flash model rotation on HTTP 429 quota limits
  * - 5-line Sliding Context Window for accurate pronouns & natural Vietnamese dubbing
  * - 1-Hop Inline Audio (WAV -> Translated JSON) and Text Translation
+ *
+ * Updated: translateSubtitleText now uses free Google Translate endpoint
+ * (no API key, no Gemini quota 429 for OCR subtitle mode).
  */
 class GeminiPoolClient {
 
@@ -24,6 +29,8 @@ class GeminiPoolClient {
 
     private val cooldownMap = ConcurrentHashMap<String, Long>() // "key|model" -> readyAtEpochMs
     private val slidingContext = ArrayDeque<Pair<String, String>>()
+    private val translationCache = LruCache<String, String>(300)
+    private var lastGoogleRequestAt = 0L
 
     @Synchronized
     fun clearContext() {
@@ -117,57 +124,38 @@ class GeminiPoolClient {
         }
     }
 
+    @Synchronized
     fun translateSubtitleText(sourceText: String, cfg: LiveConfig): Result<String> {
-        val candidates = buildCandidatePairs(cfg)
-        if (candidates.isEmpty()) {
-            return Result.failure(IllegalStateException("Chưa nhập Google AI Studio API Key trong tab Cấu hình API."))
+        val text = sourceText.trim()
+        if (text.isEmpty()) return Result.success("")
+
+        val src = normalizeSourceLang(cfg.sourceLanguage)
+        val dst = normalizeTargetLang(cfg.targetLanguage)
+        val cacheKey = "$src|$dst|$text"
+
+        translationCache.get(cacheKey)?.let { cached ->
+            return Result.success(cached)
         }
 
-        val ctxStr = formatContext()
-        val systemPrompt =
-            "Bạn là bộ dịch phụ đề video trực tiếp siêu tốc từ [${cfg.sourceLanguage}] sang [${cfg.targetLanguage}].\n" +
-            "- Chỉ trả về ĐÚNG 1 dòng bản dịch ngắn gọn, tự nhiên, phù hợp để đọc lồng tiếng ngay.\n" +
-            "- Không giải thích, không thêm ngoặc kép thừa.\n" +
-            "- Ngữ cảnh các câu trước:\n$ctxStr"
+        throttleGoogle()
 
-        val payload = JSONObject().apply {
-            put("systemInstruction", JSONObject().apply {
-                put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
-            })
-            put("contents", JSONArray().put(JSONObject().apply {
-                put("parts", JSONArray().put(JSONObject().put("text", sourceText)))
-            }))
-            put("generationConfig", JSONObject().put("temperature", 0.15))
+        var translated = requestGoogleTranslate(text, src, dst, variant = 1)
+        if (translated.isNullOrBlank()) {
+            sleepQuietly(450L)
+            translated = requestGoogleTranslate(text, src, dst, variant = 2)
+        }
+        if (translated.isNullOrBlank()) {
+            sleepQuietly(700L)
+            translated = requestGoogleTranslate(text, src, dst, variant = 1)
         }
 
-        var lastError: Throwable? = null
-        for ((apiKey, model) in candidates) {
-            try {
-                val out = executeGenerateContent(apiKey, model, payload)
-                    .lineSequence()
-                    .firstOrNull { it.isNotBlank() }
-                    ?.trim()
-                    .orEmpty()
-                if (out.isNotEmpty()) {
-                    appendContext(sourceText, out)
-                    return Result.success(out)
-                }
-            } catch (e: HttpStatusException) {
-                lastError = e
-                if (e.code == 429 || e.message?.contains("RESOURCE_EXHAUSTED", ignoreCase = true) == true) {
-                    cooldownMap["$apiKey|$model"] = System.currentTimeMillis() + 60_000L
-                    continue
-                }
-                if (e.code == 404) {
-                    // Retired or unavailable model: skip for 24h and rotate to next model
-                    cooldownMap["$apiKey|$model"] = System.currentTimeMillis() + 86_400_000L
-                    continue
-                }
-            } catch (e: Exception) {
-                lastError = e
-            }
+        return if (!translated.isNullOrBlank()) {
+            appendContext(text, translated)
+            translationCache.put(cacheKey, translated)
+            Result.success(translated)
+        } else {
+            Result.failure(RuntimeException("Google Translate tạm thời không phản hồi. Kiểm tra mạng rồi thử lại."))
         }
-        return Result.failure(lastError ?: RuntimeException("Không thể dịch với các API Key hiện tại."))
     }
 
     fun translateAudioWav(wavBytes: ByteArray, cfg: LiveConfig): Result<AudioTranslationResult> {
@@ -221,6 +209,116 @@ class GeminiPoolClient {
             }
         }
         return Result.failure(lastError ?: RuntimeException("Lỗi dịch âm thanh."))
+    }
+
+    private fun normalizeSourceLang(lang: String): String {
+        return when (lang.trim().lowercase()) {
+            "", "auto" -> "auto"
+            "zh", "zh-cn", "zh-hans", "zh_cn", "chinese", "trung", "tiếng trung", "tieng trung" -> "zh-CN"
+            "zh-tw", "zh-hk", "zh-hant" -> "zh-TW"
+            "en", "english" -> "en"
+            "ko", "korean" -> "ko"
+            "ja", "japanese" -> "ja"
+            else -> lang.trim()
+        }
+    }
+
+    private fun normalizeTargetLang(lang: String): String {
+        return when (lang.trim().lowercase()) {
+            "", "vi", "vi-vn", "vi_vn", "vietnamese", "tiếng việt", "tieng viet" -> "vi"
+            "en", "english" -> "en"
+            "zh", "zh-cn" -> "zh-CN"
+            else -> lang.trim()
+        }
+    }
+
+    private fun throttleGoogle(minIntervalMs: Long = 300L) {
+        val now = System.currentTimeMillis()
+        val wait = minIntervalMs - (now - lastGoogleRequestAt)
+        if (wait > 0) sleepQuietly(wait)
+        lastGoogleRequestAt = System.currentTimeMillis()
+    }
+
+    private fun sleepQuietly(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun requestGoogleTranslate(
+        text: String,
+        src: String,
+        dst: String,
+        variant: Int
+    ): String? {
+        val encoded = URLEncoder.encode(text, "UTF-8")
+        val urlStr = when (variant) {
+            2 -> "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=$src&tl=$dst&q=$encoded"
+            else -> "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$src&tl=$dst&dt=t&q=$encoded"
+        }
+
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6_000
+                readTimeout = 10_000
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36")
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) return null
+            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            if (variant == 2) parseGoogleVariant2(body) else parseGoogleVariant1(body)
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun parseGoogleVariant1(body: String): String? {
+        return try {
+            val root = JSONArray(body)
+            val segments = root.optJSONArray(0) ?: return null
+            val sb = StringBuilder()
+            for (i in 0 until segments.length()) {
+                val seg = segments.optJSONArray(i) ?: continue
+                if (!seg.isNull(0)) {
+                    sb.append(seg.optString(0, ""))
+                }
+            }
+            sb.toString().trim().ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseGoogleVariant2(body: String): String? {
+        return try {
+            val root = JSONArray(body)
+            val sb = StringBuilder()
+            for (i in 0 until root.length()) {
+                when (val item = root.get(i)) {
+                    is JSONArray -> {
+                        if (item.length() > 0 && !item.isNull(0)) {
+                            val first = item.get(0)
+                            if (first is JSONArray && first.length() > 0 && !first.isNull(0)) {
+                                sb.append(first.optString(0, ""))
+                            } else if (first is String) {
+                                sb.append(first)
+                            }
+                        }
+                    }
+                    is String -> sb.append(item)
+                }
+            }
+            sb.toString().trim().ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun executeGenerateContent(apiKey: String, model: String, body: JSONObject): String {
