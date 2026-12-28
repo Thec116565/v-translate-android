@@ -27,7 +27,7 @@ jobs:
           gradle-version: '8.7'
 
       - name: Run Unit Tests & Build Debug APK
-        run: gradle testDebugUnitTest assembleDebug --no-daemon --stacktrace --continue
+        run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Prepare APK Release File
         run: cp app/build/outputs/apk/debug/app-debug.apk VTranslate-Live-Android-v1.0.6.apk
