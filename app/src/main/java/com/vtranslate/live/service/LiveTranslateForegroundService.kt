@@ -11,6 +11,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -27,6 +31,7 @@ import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
@@ -39,9 +44,9 @@ import com.vtranslate.live.data.SettingsRepository
 import com.vtranslate.live.domain.CaptureMode
 import com.vtranslate.live.domain.LiveConfig
 import com.vtranslate.live.domain.OcrRegionPct
-import com.vtranslate.live.domain.TextDeduplicator
 import com.vtranslate.live.domain.WavAudioEncoder
 import com.vtranslate.live.ui.MainActivity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,6 +65,7 @@ class LiveTranslateForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var captureJob: Job? = null
+    private var ocrWorkerJob: Job? = null
     private var translationJob: Job? = null
 
     private lateinit var settingsRepo: SettingsRepository
@@ -74,8 +80,10 @@ class LiveTranslateForegroundService : Service() {
     private var audioRecord: AudioRecord? = null
 
     private val isTtsSpeaking = AtomicBoolean(false)
+    private val activeRequestId = AtomicLong(0L)
     private val lastCommittedText = AtomicReference("")
     private val lastCommitTime = AtomicLong(0L)
+    private val latestFrame = AtomicReference<Bitmap?>(null)
     private var sessionStartEpochMs: Long = 0L
 
     @Volatile
@@ -223,6 +231,7 @@ class LiveTranslateForegroundService : Service() {
     val cfg = settingsRepo.loadConfig()
     cachedConfig = cfg
     geminiClient.clearContext()
+    activeRequestId.set(0L)
     lastCommittedText.set("")
     lastCommitTime.set(0L)
     sessionStartEpochMs = System.currentTimeMillis()
@@ -278,8 +287,12 @@ private fun handleTogglePause() {
 private fun restartCaptureLoopOnly(mode: CaptureMode) {
     captureJob?.cancel()
     captureJob = null
+    ocrWorkerJob?.cancel()
+    ocrWorkerJob = null
     translationJob?.cancel()
     translationJob = null
+    latestFrame.getAndSet(null)?.let { if (!it.isRecycled) it.recycle() }
+
     runCatching { virtualDisplay?.release() }
     virtualDisplay = null
     runCatching { imageReader?.close() }
@@ -298,182 +311,247 @@ private fun restartCaptureLoopOnly(mode: CaptureMode) {
 }
 
 private suspend fun runScreenOcrLoop() {
-    var currentLangKey = ""
-    var recognizer: TextRecognizer? = null
     val prevLumaRef = AtomicReference<ByteArray?>(null)
-    var ocrJob: Job? = null
+    val dm = resources.displayMetrics
+    val screenW = dm.widthPixels.coerceAtLeast(360)
+    val screenH = dm.heightPixels.coerceAtLeast(640)
+    val density = dm.densityDpi.coerceAtLeast(160)
+
+    val reader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 3)
+    imageReader = reader
+    virtualDisplay = mediaProjection?.createVirtualDisplay(
+        "VTranslateLiveOCR",
+        screenW, screenH, density,
+        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+        reader.surface, null, null
+    )
 
     lastCommittedText.set("")
     lastCommitTime.set(0L)
+    ocrWorkerJob = serviceScope.launch(Dispatchers.Default) { ocrWorkerLoop() }
 
     try {
-        val dm = resources.displayMetrics
-        val screenW = dm.widthPixels.coerceAtLeast(360)
-        val screenH = dm.heightPixels.coerceAtLeast(640)
-        val density = dm.densityDpi.coerceAtLeast(160)
-
-        val reader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2)
-        imageReader = reader
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
-            "VTranslateLiveOCR",
-            screenW, screenH, density,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface, null, null
-        )
-
         while (serviceScope.isActive && LiveSessionStateBus.isRunning.value) {
-            val cfg = cachedConfig
-            val intervalMs = (1000f / cfg.sampleFps.coerceIn(3.0f, 10.0f)).toLong()
-
             if (LiveSessionStateBus.isPaused.value) {
-                delay(120L)
+                delay(60L)
                 continue
             }
-
-            if (recognizer == null || currentLangKey != cfg.sourceLanguage) {
-                recognizer?.close()
-                recognizer = buildMlKitRecognizer(cfg.sourceLanguage)
-                currentLangKey = cfg.sourceLanguage
-            }
-
-            if (ocrJob?.isActive == true) {
-                delay(25L)
-                continue
-            }
-
-            val cropBmp = acquireCroppedScreenBitmap(reader, cfg)
+            val cfg = cachedConfig
+            val cropBmp = acquireLatestCroppedBitmap(reader, cfg)
             if (cropBmp == null) {
-                delay(intervalMs)
+                delay(18L)
                 continue
             }
 
-            val currentRecognizer = recognizer
-            ocrJob = serviceScope.launch(Dispatchers.Default) {
-                try {
-                    val currLuma = sampleBitmapLuma(cropBmp)
-                    val prevLuma = prevLumaRef.get()
-                    val lumaDiff = TextDeduplicator.meanLumaDifference(prevLuma, currLuma)
-                    if (prevLuma != null && lumaDiff < 0.15) {
-                        return@launch
-                    }
-                    prevLumaRef.set(currLuma)
-
-                    val ocrBmp = downscaleForOcr(cropBmp)
-                    val inputImg = InputImage.fromBitmap(ocrBmp, 0)
-                    val visionText = currentRecognizer.process(inputImg).await()
-                    if (ocrBmp !== cropBmp) ocrBmp.recycle()
-
-                    val rawText = visionText.textBlocks
-                        .sortedBy { it.boundingBox?.top ?: 0 }
-                        .joinToString(" ") { it.text.trim() }
-                        .trim()
-
-                    if (rawText.isNotBlank() && shouldCommitNewSubtitle(rawText)) {
-                        lastCommittedText.set(rawText)
-                        lastCommitTime.set(System.currentTimeMillis())
-
-                        overlayController.updateSubtitles(rawText, "Đang dịch...")
-                        translationJob?.cancel()
-                        translationJob = serviceScope.launch(Dispatchers.IO) {
-                            processSubtitleTranslation(rawText)
-                        }
-                    }
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    LiveSessionStateBus.log("⚠️ OCR: ${e.message}")
-                } finally {
-                    cropBmp.recycle()
-                }
+            val currLuma = sampleBitmapLuma(cropBmp)
+            val diff = meanLumaDiff(prevLumaRef.get(), currLuma)
+            if (prevLumaRef.get() == null || diff >= 0.006f) {
+                prevLumaRef.set(currLuma)
+                val old = latestFrame.getAndSet(cropBmp)
+                if (old != null && !old.isRecycled) old.recycle()
+            } else {
+                cropBmp.recycle()
             }
-
-            delay(intervalMs)
+            delay(28L)
         }
-    } catch (e: kotlinx.coroutines.CancellationException) {
+    } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        LiveSessionStateBus.log("⚠️ Lỗi OCR loop: ${e.message}")
+        LiveSessionStateBus.log("⚠️ OCR capture: ${e.message}")
     } finally {
-        ocrJob?.cancel()
-        translationJob?.cancel()
+        ocrWorkerJob?.cancel()
+        ocrWorkerJob = null
+    }
+}
+
+private suspend fun ocrWorkerLoop() {
+    var currentLangKey = ""
+    var recognizer: TextRecognizer? = null
+    try {
+        while (serviceScope.isActive && LiveSessionStateBus.isRunning.value) {
+            val bmp = latestFrame.getAndSet(null)
+            if (bmp == null) {
+                delay(12L)
+                continue
+            }
+            if (LiveSessionStateBus.isPaused.value) {
+                if (!bmp.isRecycled) bmp.recycle()
+                delay(40L)
+                continue
+            }
+            try {
+                val cfg = cachedConfig
+                if (recognizer == null || currentLangKey != cfg.sourceLanguage) {
+                    recognizer?.close()
+                    recognizer = buildMlKitRecognizer(cfg.sourceLanguage)
+                    currentLangKey = cfg.sourceLanguage
+                }
+
+                val ocrBmp = prepareBitmapForOcr(bmp)
+                val inputImg = InputImage.fromBitmap(ocrBmp, 0)
+                val visionText = recognizer.process(inputImg).await()
+                if (ocrBmp !== bmp) ocrBmp.recycle()
+
+                val rawText = extractSubtitleText(visionText, cfg.sourceLanguage)
+                val cleaned = NarrowContextEngine.cleanOcrText(rawText)
+
+                if (cleaned.isNotBlank() && shouldCommitNewSubtitle(cleaned)) {
+                    lastCommittedText.set(cleaned)
+                    lastCommitTime.set(System.currentTimeMillis())
+                    val myId = activeRequestId.incrementAndGet()
+
+                    overlayController.updateSubtitles(cleaned, "…")
+                    translationJob?.cancel()
+                    translationJob = serviceScope.launch(Dispatchers.IO) {
+                        translateAndDisplay(cleaned, myId)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LiveSessionStateBus.log("⚠️ OCR: ${e.message}")
+            } finally {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+    } finally {
         recognizer?.close()
     }
 }
 
-private fun shouldCommitNewSubtitle(text: String): Boolean {
-    val last = lastCommittedText.get()
-    val now = System.currentTimeMillis()
-    if (text == last) return false
-    if (now - lastCommitTime.get() < 90L && countDiff(last, text) < 3) return false
-
-    // Bỏ qua nếu OCR đọc hụt vài ký tự của chính câu vừa hiện
-    if (last.isNotEmpty() && last.contains(text) &&
-        now - lastCommitTime.get() < 1500L && text.length < last.length - 1
-    ) {
-        return false
-    }
-    return true
-}
-
-private fun countDiff(a: String, b: String): Int {
-    val minLen = minOf(a.length, b.length)
-    var diff = kotlin.math.abs(a.length - b.length)
-    for (i in 0 until minLen) {
-        if (a[i] != b[i]) diff++
-    }
-    return diff
-}
-
-private suspend fun processSubtitleTranslation(rawText: String) {
+private suspend fun translateAndDisplay(text: String, myId: Long) {
+    if (myId != activeRequestId.get()) return
     val cfg = cachedConfig
-    val ctx = geminiClient.snapshotContext()
-    val analysis = NarrowContextEngine.analyze(rawText, ctx)
+    val res = geminiClient.translateGoogleFast(text, cfg)
+    if (myId != activeRequestId.get()) return
 
-    val localHit = analysis.directLocalHit
-    if (localHit != null) {
-        geminiClient.appendContext(analysis.cleanedSource, localHit)
-        val elapsed = (System.currentTimeMillis() - sessionStartEpochMs).coerceAtLeast(0L)
-        LiveSessionStateBus.publishCue(rawText, localHit, elapsed)
-        overlayController.updateSubtitles(rawText, localHit)
-        if (cfg.enableTtsDubbing && !LiveSessionStateBus.isPaused.value) {
-            ttsSpeaker.enqueueSpeech(localHit, cfg.targetLanguage)
-        }
-        return
+    val raw = res.getOrNull()
+    val finalOut = if (raw.isNullOrBlank()) {
+        "[Chưa dịch được]"
+    } else {
+        NarrowContextEngine.sanitizeTranslation(raw)
     }
-
-    val rawResult = geminiClient.translateGoogleRawFast(analysis.cleanedSource, cfg)
-    val raw = rawResult.getOrNull()
-    if (raw.isNullOrBlank()) {
-        overlayController.updateSubtitles(rawText, "[Không dịch được]")
-        return
-    }
-
-    // Hiện ngay bản thô Google Translate
-    overlayController.updateSubtitles(rawText, raw)
-
-    // Hậu kỳ AI hẹp (~1-3ms)
-    val refined = geminiClient.refineTranslation(raw, rawText)
-    val finalOut = refined.ifBlank { raw }
+    if (myId != activeRequestId.get()) return
 
     val elapsed = (System.currentTimeMillis() - sessionStartEpochMs).coerceAtLeast(0L)
-    LiveSessionStateBus.publishCue(rawText, finalOut, elapsed)
-    overlayController.updateSubtitles(rawText, finalOut)
+    LiveSessionStateBus.publishCue(text, finalOut, elapsed)
+    overlayController.updateSubtitles(text, finalOut)
 
     if (cfg.enableTtsDubbing && !LiveSessionStateBus.isPaused.value) {
         ttsSpeaker.enqueueSpeech(finalOut, cfg.targetLanguage)
     }
 }
-    private fun downscaleForOcr(src: Bitmap): Bitmap {
-        val maxW = 640
-        if (src.width <= maxW) return src
-        val scale = maxW.toFloat() / src.width.toFloat()
-        val targetH = (src.height * scale).toInt().coerceAtLeast(32)
-        return Bitmap.createScaledBitmap(src, maxW, targetH, true)
+
+private fun shouldCommitNewSubtitle(text: String): Boolean {
+    val last = lastCommittedText.get()
+    if (text == last) return false
+    if (last.isEmpty()) return true
+
+    val now = System.currentTimeMillis()
+    val delta = now - lastCommitTime.get()
+
+    // Nếu câu mới là bản cắt ngắn / đọc hụt của câu vừa hiện -> bỏ qua
+    if (last.contains(text) && delta < 900L) return false
+
+    // Nếu câu cũ là bản cắt ngắn của câu mới (đang hiện dần) -> nhận ngay bản đầy đủ
+    if (text.contains(last) && delta < 900L) return true
+
+    val sim = similarity(last, text)
+    if (delta < 1400L && sim >= 0.88f) return false
+    if (delta < 400L && sim >= 0.72f) return false
+    if (delta < 120L && sim >= 0.50f) return false
+    return true
+}
+
+private fun similarity(a: String, b: String): Float {
+    if (a == b) return 1f
+    if (a.isEmpty() || b.isEmpty()) return 0f
+
+    val ba = bigrams(a)
+    val bb = bigrams(b)
+    var inter = 0
+    for (x in ba) if (bb.contains(x)) inter++
+    val union = ba.size + bb.size - inter
+    val jaccard = if (union == 0) 0f else inter.toFloat() / union.toFloat()
+
+    val maxLen = maxOf(a.length, b.length).toFloat()
+    val lenSim = 1f - kotlin.math.abs(a.length - b.length).toFloat() / maxLen
+    return jaccard * 0.6f + lenSim * 0.4f
+}
+
+private fun bigrams(s: String): Set<String> {
+    if (s.length < 2) return setOf(s)
+    val out = HashSet<String>(s.length)
+    for (i in 0 until s.length - 1) {
+        out.add(s.substring(i, i + 2))
+    }
+    return out
+}
+    private fun extractSubtitleText(visionText: Text, sourceLang: String): String {
+        val isCjkSource = !sourceLang.contains("Anh", true) &&
+            !sourceLang.contains("Pháp", true) &&
+            !sourceLang.contains("Nhật", true) &&
+            !sourceLang.contains("Hàn", true)
+
+        val parts = mutableListOf<Pair<Int, String>>()
+        for (block in visionText.textBlocks) {
+            for (line in block.lines) {
+                val t = line.text.trim()
+                if (t.length < 2) continue
+                if (NarrowContextEngine.isUiNoise(t)) continue
+                if (isCjkSource) {
+                    val cjk = t.count { it.code in 0x4E00..0x9FFF }
+                    if (cjk == 0) continue
+                    if (cjk.toFloat() / t.length < 0.30f) continue
+                }
+                val top = line.boundingBox?.top ?: 0
+                parts.add(top to t)
+            }
+        }
+        return parts.sortedBy { it.first }.joinToString(" ") { it.second }
     }
 
-    private fun acquireCroppedScreenBitmap(reader: ImageReader, cfg: LiveConfig): Bitmap? {
+    private fun prepareBitmapForOcr(src: Bitmap): Bitmap {
+        val targetW = when {
+            src.width < 540 -> (src.width * 1.6f).toInt().coerceAtMost(860)
+            src.width > 860 -> 860
+            else -> src.width
+        }.coerceIn(420, 900)
+
+        val scale = targetW.toFloat() / src.width.toFloat()
+        val targetH = (src.height * scale).toInt().coerceAtLeast(32)
+
+        val scaled = if (targetW == src.width) src else {
+            Bitmap.createScaledBitmap(src, targetW, targetH, true)
+        }
+
+        // Tăng tương phản nhẹ để chữ phụ đề nổi rõ trên nền phim
+        return try {
+            val contrasted = Bitmap.createBitmap(scaled.width, scaled.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(contrasted)
+            val cm = ColorMatrix().apply {
+                setSaturation(0.15f)
+                postConcat(ColorMatrix(floatArrayOf(
+                    1.35f, 0f, 0f, 0f, -45f,
+                    0f, 1.35f, 0f, 0f, -45f,
+                    0f, 0f, 1.35f, 0f, -45f,
+                    0f, 0f, 0f, 1f, 0f
+                )))
+            }
+            val paint = Paint().apply {
+                colorFilter = ColorMatrixColorFilter(cm)
+            }
+            canvas.drawBitmap(scaled, 0f, 0f, paint)
+            if (scaled !== src) scaled.recycle()
+            contrasted
+        } catch (_: Exception) {
+            scaled
+        }
+    }
+
+    private fun acquireLatestCroppedBitmap(reader: ImageReader, cfg: LiveConfig): Bitmap? {
         val image = reader.acquireLatestImage() ?: return null
-        try {
+        return try {
             val plane = image.planes.firstOrNull() ?: return null
             val buffer = plane.buffer
             val pixelStride = plane.pixelStride
@@ -495,26 +573,26 @@ private suspend fun processSubtitleTranslation(rawText: String) {
                 bandBmp.copyPixelsFromBuffer(buffer.slice())
                 val cropped = Bitmap.createBitmap(bandBmp, x, 0, w.coerceAtMost(bandBmp.width - x), h)
                 bandBmp.recycle()
-                return cropped
+                cropped
+            } else {
+                buffer.rewind()
+                val fullBmp = Bitmap.createBitmap(fullStrideW, image.height, Bitmap.Config.ARGB_8888)
+                fullBmp.copyPixelsFromBuffer(buffer)
+                val cropped = Bitmap.createBitmap(fullBmp, x, y, w, h)
+                fullBmp.recycle()
+                cropped
             }
-
-            buffer.rewind()
-            val fullBmp = Bitmap.createBitmap(fullStrideW, image.height, Bitmap.Config.ARGB_8888)
-            fullBmp.copyPixelsFromBuffer(buffer)
-            val cropped = Bitmap.createBitmap(fullBmp, x, y, w, h)
-            fullBmp.recycle()
-            return cropped
         } catch (_: Exception) {
-            return null
+            null
         } finally {
             image.close()
         }
     }
 
     private fun sampleBitmapLuma(bmp: Bitmap): ByteArray {
-        val stepX = (bmp.width / 32).coerceAtLeast(1)
-        val stepY = (bmp.height / 12).coerceAtLeast(1)
-        val out = ByteArrayOutputStream(512)
+        val stepX = (bmp.width / 40).coerceAtLeast(1)
+        val stepY = (bmp.height / 16).coerceAtLeast(1)
+        val out = ByteArrayOutputStream(640)
         var y = 0
         while (y < bmp.height) {
             var x = 0
@@ -530,6 +608,16 @@ private suspend fun processSubtitleTranslation(rawText: String) {
             y += stepY
         }
         return out.toByteArray()
+    }
+
+    private fun meanLumaDiff(prev: ByteArray?, curr: ByteArray): Float {
+        if (prev == null) return 1f
+        if (prev.size != curr.size || curr.isEmpty()) return 1f
+        var sum = 0L
+        for (i in curr.indices) {
+            sum += kotlin.math.abs((prev[i].toInt() and 0xFF) - (curr[i].toInt() and 0xFF))
+        }
+        return sum.toFloat() / (curr.size * 255f)
     }
 
     private fun buildMlKitRecognizer(sourceLang: String): TextRecognizer {
@@ -661,9 +749,13 @@ private suspend fun processSubtitleTranslation(rawText: String) {
     private fun stopCaptureResources() {
         captureJob?.cancel()
         captureJob = null
+        ocrWorkerJob?.cancel()
+        ocrWorkerJob = null
         translationJob?.cancel()
         translationJob = null
         ttsSpeaker.stopImmediately()
+        latestFrame.getAndSet(null)?.let { if (!it.isRecycled) it.recycle() }
+
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }
@@ -736,7 +828,7 @@ private suspend fun processSubtitleTranslation(rawText: String) {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("V-Translate Live đang hoạt động")
-            .setContentText("Đang dịch & lồng tiếng trực tiếp trên màn hình")
+            .setContentText("Đang dịch trực tiếp trên màn hình")
             .setContentIntent(openIntent)
             .setOngoing(true)
             .addAction(0, "Tạm dừng/Tiếp", pauseIntent)
