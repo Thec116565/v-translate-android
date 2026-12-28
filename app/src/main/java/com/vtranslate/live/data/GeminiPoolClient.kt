@@ -20,7 +20,7 @@ class GeminiPoolClient {
 
     private val cooldownMap = ConcurrentHashMap<String, Long>()
     private val slidingContext = ArrayDeque<Pair<String, String>>()
-    private val translationCache = LruCache<String, String>(500)
+    private val rawGoogleCache = LruCache<String, String>(800)
 
     private val googleThrottleLock = Any()
     private var lastGoogleRequestAt = 0L
@@ -28,16 +28,16 @@ class GeminiPoolClient {
     @Synchronized
     fun clearContext() {
         slidingContext.clear()
-        translationCache.evictAll()
+        rawGoogleCache.evictAll()
     }
 
     @Synchronized
-    private fun snapshotContext(): List<Pair<String, String>> {
+    fun snapshotContext(): List<Pair<String, String>> {
         return slidingContext.toList()
     }
 
     @Synchronized
-    private fun appendContext(source: String, translated: String) {
+    fun appendContext(source: String, translated: String) {
         if (slidingContext.size >= 5) {
             slidingContext.removeFirst()
         }
@@ -119,46 +119,68 @@ class GeminiPoolClient {
         }
     }
 
+    // Bước 1: Google Translate thô, KHÔNG hậu kỳ (trả nhanh cho overlay)
+    fun translateGoogleRaw(cleanedSource: String, cfg: LiveConfig): Result<String> {
+        val text = cleanedSource.trim()
+        if (text.isEmpty()) return Result.success("")
+
+        val src = normalizeSourceLang(cfg.sourceLanguage)
+        val dst = normalizeTargetLang(cfg.targetLanguage)
+        val cacheKey = "raw|$src|$dst|$text"
+
+        rawGoogleCache.get(cacheKey)?.let { cached ->
+            return Result.success(cached)
+        }
+
+        throttleGoogle(10L)
+
+        var raw: String? = null
+        for (variant in intArrayOf(1, 2, 3)) {
+            val candidate = requestGoogleTranslate(text, src, dst, variant)
+            if (isValidTranslation(text, candidate, dst)) {
+                raw = candidate
+                break
+            }
+        }
+
+        return if (!raw.isNullOrBlank()) {
+            rawGoogleCache.put(cacheKey, raw)
+            Result.success(raw)
+        } else {
+            Result.failure(RuntimeException("Google Translate không phản hồi."))
+        }
+    }
+
+    // Bước 2: AI hẹp hậu kỳ + học cụm từ (chạy sau, chỉ 1-3ms)
+    fun refineTranslation(rawTranslation: String, cleanedSource: String): String {
+        val ctx = snapshotContext()
+        val analysis = NarrowContextEngine.analyze(cleanedSource, ctx)
+        val refined = NarrowContextEngine.postProcess(rawTranslation, analysis)
+        val out = refined.ifBlank { rawTranslation.trim() }
+        if (out.isNotBlank()) {
+            appendContext(analysis.cleanedSource, out)
+            if (analysis.cleanedSource.length in 2..20) {
+                NarrowContextEngine.learnPhrase(analysis.cleanedSource, out)
+            }
+        }
+        return out
+    }
+
+    // Dùng cho chế độ Âm thanh hoặc nơi cần gộp cả 2 bước
     fun translateSubtitleText(sourceText: String, cfg: LiveConfig): Result<String> {
         val text = sourceText.trim()
         if (text.isEmpty()) return Result.success("")
 
-        val ctx = snapshotContext()
-        val analysis = NarrowContextEngine.analyze(text, ctx)
-
+        val cleanedSource = NarrowContextEngine.analyze(text, snapshotContext()).cleanedSource
+        val analysis = NarrowContextEngine.analyze(cleanedSource, snapshotContext())
         analysis.directLocalHit?.let { local ->
             appendContext(analysis.cleanedSource, local)
             return Result.success(local)
         }
 
-        val src = normalizeSourceLang(cfg.sourceLanguage)
-        val dst = normalizeTargetLang(cfg.targetLanguage)
-        val cacheKey = "final|$src|$dst|${analysis.scene}|${analysis.addresseePronoun}|${analysis.speakerPronoun}|${analysis.cleanedSource}"
-
-        translationCache.get(cacheKey)?.let { cached ->
-            appendContext(analysis.cleanedSource, cached)
-            return Result.success(cached)
-        }
-
-        throttleGoogle(20L)
-
-        var raw = requestGoogleTranslate(analysis.cleanedSource, src, dst, 1)
-        if (raw.isNullOrBlank()) {
-            raw = requestGoogleTranslate(analysis.cleanedSource, src, dst, 2)
-        }
-
-        val finalOut = raw?.let { NarrowContextEngine.postProcess(it, analysis) }
-
-        return if (!finalOut.isNullOrBlank()) {
-            appendContext(analysis.cleanedSource, finalOut)
-            translationCache.put(cacheKey, finalOut)
-            if (analysis.cleanedSource.length in 2..20) {
-                NarrowContextEngine.learnPhrase(analysis.cleanedSource, finalOut)
-            }
-            Result.success(finalOut)
-        } else {
-            Result.failure(RuntimeException("Không dịch được câu này."))
-        }
+        val raw = translateGoogleRaw(cleanedSource, cfg).getOrElse { return Result.failure(it) }
+        val refined = refineTranslation(raw, cleanedSource)
+        return Result.success(refined.ifBlank { raw })
     }
         fun translateAudioWav(wavBytes: ByteArray, cfg: LiveConfig): Result<AudioTranslationResult> {
         val candidates = buildCandidatePairs(cfg)
@@ -268,24 +290,20 @@ class GeminiPoolClient {
         return true
     }
 
-    private fun requestGoogleTranslate(
-        text: String,
-        src: String,
-        dst: String,
-        variant: Int
-    ): String? {
+    private fun requestGoogleTranslate(text: String, src: String, dst: String, variant: Int): String? {
         val encoded = URLEncoder.encode(text, "UTF-8").replace("+", "%20")
         val urlStr = when (variant) {
-            1 -> "https://translate.google.com/translate_a/single?client=gtx&sl=$src&tl=$dst&dt=t&q=$encoded"
-            else -> "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=$src&tl=$dst&q=$encoded"
+            1 -> "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$src&tl=$dst&dt=t&q=$encoded"
+            2 -> "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=$src&tl=$dst&q=$encoded"
+            else -> "https://translate.google.com/translate_a/single?client=gtx&sl=$src&tl=$dst&dt=t&q=$encoded"
         }
 
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 1_200
-                readTimeout = 1_500
+                connectTimeout = 900
+                readTimeout = 1_300
                 setRequestProperty(
                     "User-Agent",
                     "Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36 " +
@@ -296,9 +314,7 @@ class GeminiPoolClient {
             }
             val code = conn.responseCode
             if (code !in 200..299) return null
-            val body = BufferedReader(
-                InputStreamReader(conn.inputStream, Charsets.UTF_8)
-            ).use { it.readText() }
+            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
 
             if (variant == 2) parseGoogleDict(body) else parseGoogleSingle(body)
         } catch (_: Exception) {
