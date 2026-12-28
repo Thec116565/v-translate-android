@@ -73,6 +73,7 @@ class LiveTranslateForegroundService : Service() {
 
     private val isTtsSpeaking = AtomicBoolean(false)
     private val latestTranslateToken = AtomicLong(0L)
+    private val lastDisplayedRequestId = AtomicLong(0L)
     private var sessionStartEpochMs: Long = 0L
 
     @Volatile
@@ -221,7 +222,8 @@ class LiveTranslateForegroundService : Service() {
     cachedConfig = cfg
     geminiClient.clearContext()
     deduplicator.reset()
-    latestTranslateToken.incrementAndGet()
+    latestTranslateToken.set(0L)
+    lastDisplayedRequestId.set(0L)
     sessionStartEpochMs = System.currentTimeMillis()
 
     ttsSpeaker.baseSpeed = cfg.ttsBaseSpeed
@@ -260,7 +262,6 @@ private fun handleTogglePause() {
     LiveSessionStateBus.setPaused(nextPaused)
     if (nextPaused) {
         ttsSpeaker.stopImmediately()
-        latestTranslateToken.incrementAndGet()
         LiveSessionStateBus.log("⏸ Đã tạm dừng dịch.")
     } else {
         LiveSessionStateBus.log("▶ Tiếp tục dịch.")
@@ -283,7 +284,6 @@ private fun restartCaptureLoopOnly(mode: CaptureMode) {
     runCatching { audioRecord?.stop() }
     runCatching { audioRecord?.release() }
     audioRecord = null
-    latestTranslateToken.incrementAndGet()
 
     captureJob = serviceScope.launch {
         if (mode == CaptureMode.SCREEN_OCR) {
@@ -301,7 +301,7 @@ private suspend fun runScreenOcrLoop() {
 
     var pendingRawText: String? = null
     var pendingSinceMs: Long = 0L
-    val stableThresholdMs = 90L
+    val stableThresholdMs = 50L
 
     try {
         val dm = resources.displayMetrics
@@ -343,7 +343,7 @@ private suspend fun runScreenOcrLoop() {
                 try {
                     val currLuma = sampleBitmapLuma(cropBmp)
                     val diff = TextDeduplicator.meanLumaDifference(prevLumaSample, currLuma)
-                    if (diff >= 1.5) {
+                    if (diff >= 0.5) {
                         prevLumaSample = currLuma
                         val inputImg = InputImage.fromBitmap(cropBmp, 0)
                         val visionText = recognizer.process(inputImg).await()
@@ -536,17 +536,16 @@ private fun buildMlKitRecognizer(sourceLang: String): TextRecognizer {
 
                     val cfg = settingsRepo.loadConfig()
                     val wavBytes = WavAudioEncoder.encodePcm16ToWavBytes(pcmBytes, sampleRate, 1)
-                    val token = latestTranslateToken.incrementAndGet()
+                    val requestId = latestTranslateToken.incrementAndGet()
                     serviceScope.launch(Dispatchers.IO) {
                         val res = geminiClient.translateAudioWav(wavBytes, cfg)
-                        if (token != latestTranslateToken.get()) return@launch
                         res.onSuccess { item ->
                             if (item.translatedText.isNotBlank()) {
                                 onTranslationReady(
                                     item.sourceText.ifBlank { "🎵 (Âm thanh trực tiếp)" },
                                     item.translatedText,
                                     cfg,
-                                    token
+                                    requestId
                                 )
                             }
                         }.onFailure { err ->
@@ -571,19 +570,15 @@ private fun buildMlKitRecognizer(sourceLang: String): TextRecognizer {
     }
 
     private fun translateAndEmitText(sourceText: String, cfg: LiveConfig) {
-        val token = latestTranslateToken.incrementAndGet()
+        val requestId = latestTranslateToken.incrementAndGet()
         serviceScope.launch(Dispatchers.IO) {
             val res = geminiClient.translateSubtitleText(sourceText, cfg)
-            if (token != latestTranslateToken.get()) return@launch
-
             res.onSuccess { translated ->
-                if (translated.isNotBlank() && token == latestTranslateToken.get()) {
-                    onTranslationReady(sourceText, translated, cfg, token)
+                if (translated.isNotBlank() && requestId >= lastDisplayedRequestId.get()) {
+                    onTranslationReady(sourceText, translated, cfg, requestId)
                 }
             }.onFailure { err ->
-                if (token == latestTranslateToken.get()) {
-                    LiveSessionStateBus.log("⚠️ Lỗi dịch: ${err.message}")
-                }
+                LiveSessionStateBus.log("⚠️ Lỗi dịch: ${err.message}")
             }
         }
     }
@@ -592,9 +587,11 @@ private fun buildMlKitRecognizer(sourceLang: String): TextRecognizer {
         sourceText: String,
         translatedText: String,
         cfg: LiveConfig,
-        token: Long
+        requestId: Long
     ) {
-        if (token != latestTranslateToken.get()) return
+        if (LiveSessionStateBus.isPaused.value) return
+        if (requestId < lastDisplayedRequestId.get()) return
+        lastDisplayedRequestId.set(requestId)
         val elapsed = (System.currentTimeMillis() - sessionStartEpochMs).coerceAtLeast(0L)
         LiveSessionStateBus.publishCue(sourceText, translatedText, elapsed)
         overlayController.updateSubtitles(sourceText, translatedText)
@@ -607,7 +604,6 @@ private fun buildMlKitRecognizer(sourceLang: String): TextRecognizer {
         captureJob?.cancel()
         captureJob = null
         ttsSpeaker.stopImmediately()
-        latestTranslateToken.incrementAndGet()
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }
