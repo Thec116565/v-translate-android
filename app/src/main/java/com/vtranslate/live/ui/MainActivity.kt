@@ -1,4 +1,5 @@
 package com.vtranslate.live.ui
+
 import android.Manifest
 import android.app.Activity
 import android.content.Context
@@ -283,7 +284,7 @@ fun VTranslateMainScreen(
                     1 -> ApiPoolTab(
                         config = config,
                         onUpdateConfig = ::updateAndSave,
-                        onTestKey = { key, model, onResult ->
+                        onTestKey = fun(key: String, model: String, onResult: (String) -> Unit) {
                             scope.launch {
                                 val res = withContext(Dispatchers.IO) {
                                     geminiTester.testConnection(key, model)
@@ -291,7 +292,7 @@ fun VTranslateMainScreen(
                                 onResult(res.fold(onSuccess = { "✅ $it" }, onFailure = { "❌ ${it.message}" }))
                             }
                         },
-                        onFetchModels = { key, onResult ->
+                        onFetchModels = fun(key: String, onResult: (Result<List<String>>) -> Unit) {
                             scope.launch {
                                 val res = withContext(Dispatchers.IO) {
                                     geminiTester.fetchAvailableModels(key)
@@ -315,7 +316,6 @@ fun VTranslateMainScreen(
         }
     }
 }
-
 private fun requestMediaProjection(context: Context, launchIntent: (Intent) -> Unit) {
     val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
     launchIntent(mpm.createScreenCaptureIntent())
@@ -432,4 +432,419 @@ private fun LiveControlTab(
                     }
                 }
 
-                val srcLangs = listOf("Tự động nhận diện (Auto)", "Tiếng Trung (Douyin/Bilibili)", "Tiếng Anh", "Tiếng Nhật", "Tiếng Hàn
+                val srcLangs = listOf("Tự động nhận diện (Auto)", "Tiếng Trung (Douyin/Bilibili)", "Tiếng Anh", "Tiếng Nhật", "Tiếng Hàn")
+                Text("Ngôn ngữ gốc: ${config.sourceLanguage}", fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    srcLangs.forEach { lang ->
+                        val shortName = lang.substringBefore(" (")
+                        OutlinedButton(
+                            onClick = { onUpdateConfig(config.copy(sourceLanguage = lang)) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(shortName, fontSize = 10.sp)
+                        }
+                    }
+                }
+
+                val dstLangs = listOf("Tiếng Việt", "English", "中文", "日本語", "한국어")
+                Text("Dịch sang: ${config.targetLanguage}", fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    dstLangs.forEach { lang ->
+                        OutlinedButton(
+                            onClick = { onUpdateConfig(config.copy(targetLanguage = lang)) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(lang, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("2. Vùng Quét Phụ Đề Màn Hình (OCR)", fontWeight = FontWeight.Bold, color = Color(0xFF4ADE80))
+                    Switch(checked = showRegionBox, onCheckedChange = onToggleRegionGuide)
+                }
+                Text(
+                    "Bật công tắc để hiện khung viền xanh lá và căn chỉnh vừa khít dòng phụ đề:",
+                    fontSize = 12.sp,
+                    color = Color(0xFF94A3B8)
+                )
+
+                val r = config.ocrRegion
+                Text("Trên (Top): ${(r.topPct * 100).toInt()}%  |  Dưới (Bottom): ${(r.bottomPct * 100).toInt()}%", fontSize = 12.sp)
+                Slider(
+                    value = r.topPct,
+                    onValueChange = { v ->
+                        val next = r.copy(topPct = v.coerceAtMost(r.bottomPct - 0.06f))
+                        onUpdateConfig(config.copy(ocrRegion = next))
+                        if (showRegionBox) onToggleRegionGuide(true)
+                    },
+                    valueRange = 0.10f..0.90f
+                )
+                Slider(
+                    value = r.bottomPct,
+                    onValueChange = { v ->
+                        val next = r.copy(bottomPct = v.coerceAtLeast(r.topPct + 0.06f))
+                        onUpdateConfig(config.copy(ocrRegion = next))
+                        if (showRegionBox) onToggleRegionGuide(true)
+                    },
+                    valueRange = 0.20f..0.98f
+                )
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text("Nhật ký hoạt động:", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Spacer(modifier = Modifier.height(4.dp))
+                logs.takeLast(6).forEach { ln ->
+                    Text(ln, fontSize = 11.sp, color = Color(0xFFCBD5E1))
+                }
+            }
+        }
+    }
+}
+@Composable
+private fun ApiPoolTab(
+    config: LiveConfig,
+    onUpdateConfig: (LiveConfig) -> Unit,
+    onTestKey: (String, String, (String) -> Unit) -> Unit,
+    onFetchModels: (String, (Result<List<String>>) -> Unit) -> Unit,
+) {
+    var keysText by remember(config.apiKeys) { mutableStateOf(config.apiKeys.joinToString("\n")) }
+    var testResult by remember { mutableStateOf("Chưa kiểm tra.") }
+    var modelListText by remember { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("🔑 Google AI Studio API Keys (cho chế độ Âm thanh)", fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
+                Text(
+                    "Chế độ Quét Màn Hình OCR dùng Google Translate miễn phí, không cần API Key. API Key dùng khi chọn Thu Âm Nội Bộ:",
+                    fontSize = 12.sp,
+                    color = Color(0xFF94A3B8)
+                )
+                OutlinedTextField(
+                    value = keysText,
+                    onValueChange = { keysText = it },
+                    placeholder = { Text("AIzaSy...\nAIzaSy...") },
+                    minLines = 4,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            val parsed = keysText.split(",", "\n").map { it.trim() }.filter { it.isNotEmpty() }
+                            onUpdateConfig(config.copy(apiKeys = parsed))
+                            testResult = "Đã lưu ${parsed.size} API Key."
+                        }
+                    ) {
+                        Text("💾 Lưu Danh Sách Key")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val firstKey = keysText.split(",", "\n").map { it.trim() }.firstOrNull { it.isNotEmpty() }
+                            if (firstKey == null) {
+                                testResult = "❌ Hãy nhập ít nhất 1 API Key trước."
+                            } else {
+                                testResult = "⏳ Đang kiểm tra kết nối..."
+                                onTestKey(firstKey, config.preferredModel) { msg ->
+                                    testResult = msg
+                                }
+                            }
+                        }
+                    ) {
+                        Text("⚡ Test Key Đầu Tiên")
+                    }
+                }
+                Text(testResult, fontSize = 12.sp, color = Color(0xFF4ADE80))
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("🤖 Mô Hình Gemini Flash Ưu Tiên (chế độ Âm thanh)", fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
+                val models = (config.flashModelPool + listOf("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "gemini-2.5-flash")).distinct()
+                models.forEach { m ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = config.preferredModel == m,
+                            onCheckedChange = { if (it) onUpdateConfig(config.copy(preferredModel = m)) }
+                        )
+                        Text(m, fontSize = 13.sp)
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        val firstKey = keysText.split(",", "\n").map { it.trim() }.firstOrNull { it.isNotEmpty() }
+                        if (firstKey == null) {
+                            modelListText = "❌ Hãy nhập ít nhất 1 API Key ở trên trước."
+                        } else {
+                            modelListText = "⏳ Đang truy vấn Google AI Studio..."
+                            onFetchModels(firstKey) { res ->
+                                res.onSuccess { list ->
+                                    val flashList = list.filter { it.contains("flash", ignoreCase = true) }
+                                        .ifEmpty { list.take(6) }
+                                    onUpdateConfig(
+                                        config.copy(
+                                            flashModelPool = flashList,
+                                            preferredModel = flashList.firstOrNull() ?: config.preferredModel
+                                        )
+                                    )
+                                    modelListText = "✅ Tìm thấy ${list.size} model (${flashList.joinToString(", ")})"
+                                }.onFailure { err ->
+                                    modelListText = "❌ Lỗi lấy DS model: ${err.message}"
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("🔄 Lấy & Xác nhận DS Model còn hoạt động")
+                }
+                if (modelListText.isNotBlank()) {
+                    Text(modelListText, fontSize = 12.sp, color = Color(0xFF4ADE80))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = config.autoRotateFlashModels,
+                        onCheckedChange = { onUpdateConfig(config.copy(autoRotateFlashModels = it)) }
+                    )
+                    Text("Tự động xoay vòng model Flash dự phòng khi gặp 429", fontSize = 13.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StyleAndVoiceTab(
+    config: LiveConfig,
+    previewSpeaker: TtsAudioDuckerSpeaker,
+    onUpdateConfig: (LiveConfig) -> Unit,
+) {
+    var availableVoices by remember(config.targetLanguage) {
+        mutableStateOf(previewSpeaker.listVoicesForLanguage(config.targetLanguage))
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xD91E293B)),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("🔊 Lồng Tiếng TTS & Tự Động Nhỏ Tiếng Video", fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = config.enableTtsDubbing,
+                        onCheckedChange = { onUpdateConfig(config.copy(enableTtsDubbing = it)) }
+                    )
+                    Text("Bật đọc lồng tiếng tự động ngay khi có câu dịch mới", fontSize = 13.sp)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = config.enableAudioDucking,
+                        onCheckedChange = { onUpdateConfig(config.copy(enableAudioDucking = it)) }
+                    )
+                    Text("Tự động hạ nhỏ tiếng ứng dụng video gốc (Audio Ducking)", fontSize = 13.sp)
+                }
+                                Text("Tốc độ đọc cơ sở: ${String.format("%.2fx", config.ttsBaseSpeed)}", fontSize = 13.sp)
+                Slider(
+                    value = config.ttsBaseSpeed,
+                    onValueChange = { onUpdateConfig(config.copy(ttsBaseSpeed = it)) },
+                    valueRange = 0.85f..1.50f
+                )
+                Text("Cao độ giọng (Pitch): ${String.format("%.2f", config.ttsPitch)}", fontSize = 13.sp)
+                Slider(
+                    value = config.ttsPitch,
+                    onValueChange = { onUpdateConfig(config.copy(ttsPitch = it)) },
+                    valueRange = 0.70f..1.35f
+                )
+
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("🎙 Chọn Giọng Đọc (${config.targetLanguage}):", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    OutlinedButton(onClick = {
+                        availableVoices = previewSpeaker.listVoicesForLanguage(config.targetLanguage)
+                    }) {
+                        Text("🔄 Quét giọng (${availableVoices.size})", fontSize = 11.sp)
+                    }
+                }
+
+                if (availableVoices.isEmpty()) {
+                    Text(
+                        "Đang dùng giọng mặc định hệ thống (Bấm 'Quét giọng' để tải danh sách giọng đọc trên máy).",
+                        fontSize = 12.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                } else {
+                    availableVoices.take(8).forEach { voiceOpt: TtsVoiceOption ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Checkbox(
+                                checked = config.ttsVoiceName == voiceOpt.name,
+                                onCheckedChange = { checked ->
+                                    val nextVoice = if (checked) voiceOpt.name else ""
+                                    onUpdateConfig(config.copy(ttsVoiceName = nextVoice))
+                                }
+                            )
+                            Text(
+                                voiceOpt.displayLabel,
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(onClick = {
+                                previewSpeaker.baseSpeed = config.ttsBaseSpeed
+                                previewSpeaker.basePitch = config.ttsPitch
+                                previewSpeaker.previewVoice(
+                                    "Xin chào, đây là giọng đọc lồng tiếng trực tiếp.",
+                                    config.targetLanguage,
+                                    voiceOpt.name
+                                )
+                            }) {
+                                Text("▶ Thử", fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("🪟 Giao Diện Khung Phụ Đề Nổi", fontWeight = FontWeight.Bold, color = Color(0xFF4ADE80))
+                Text("Cỡ chữ phụ đề nổi: ${config.overlayFontSizeSp} sp", fontSize = 13.sp)
+                Slider(
+                    value = config.overlayFontSizeSp.toFloat(),
+                    onValueChange = { onUpdateConfig(config.copy(overlayFontSizeSp = it.toInt())) },
+                    valueRange = 14f..32f
+                )
+                Text("Độ mờ nền khung phụ đề: ${(config.overlayBgAlpha * 100).toInt()}%", fontSize = 13.sp)
+                Slider(
+                    value = config.overlayBgAlpha,
+                    onValueChange = { onUpdateConfig(config.copy(overlayBgAlpha = it)) },
+                    valueRange = 0.30f..0.95f
+                )
+                val colors = listOf(
+                    "#FFE600" to "Vàng",
+                    "#FFFFFF" to "Trắng",
+                    "#4ADE80" to "Xanh lá",
+                    "#38BDF8" to "Xanh dương"
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    colors.forEach { (hex, label) ->
+                        OutlinedButton(
+                            onClick = { onUpdateConfig(config.copy(overlayTextColorHex = hex)) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(label, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HistoryTranscriptTab(
+    context: Context,
+    history: List<LiveSubtitleCue>,
+    onClear: () -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = {
+                    if (history.isEmpty()) return@Button
+                    val srtText = history.joinToString("\n") { it.toSrtBlock() }
+                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "live_session_vi.srt")
+                        putExtra(Intent.EXTRA_TEXT, srtText)
+                    }
+                    context.startActivity(Intent.createChooser(sendIntent, "Xuất / Chia sẻ phụ đề .SRT"))
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("📤 Xuất / Chia sẻ .SRT (${history.size})")
+            }
+            OutlinedButton(onClick = onClear) {
+                Text("🗑 Xóa")
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            items(history.reversed(), key = { it.index }) { cue ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text(
+                            text = "#${cue.index} [${LiveSubtitleCue.formatSrtTime(cue.timestampMs).take(8)}]  ${cue.translatedText}",
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFFFE600),
+                            fontSize = 14.sp
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Gốc: ${cue.sourceText}",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
