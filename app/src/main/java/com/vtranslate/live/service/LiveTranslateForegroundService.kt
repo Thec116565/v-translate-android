@@ -52,12 +52,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Standalone Android Foreground Service that executes:
- * - Mode A: MediaProjection Screen Capture + ML Kit On-Device OCR + Gemini Pool Translation
- * - Mode B: AudioPlaybackCapture Internal Audio + RMS VAD + Gemini 1-Hop Audio Translation
- * - Floating Subtitle Overlay + Dynamic TTS Dubbing with Automatic App Audio Ducking
+ * Dịch phụ đề trực tiếp kiểu Vietsub:
+ * - OCR màn hình (ML Kit) + debounce ổn định chữ + latest-wins
+ * - Google Translate thô + NarrowContextEngine hậu kỳ theo ngữ cảnh 5 câu
+ * - Không dùng TTS để giữ tốc độ và hiển thị phụ đề chữ mượt
  */
 class LiveTranslateForegroundService : Service() {
 
@@ -77,6 +78,7 @@ class LiveTranslateForegroundService : Service() {
     private var audioRecord: AudioRecord? = null
 
     private val isTtsSpeaking = AtomicBoolean(false)
+    private val latestTranslateToken = AtomicLong(0L)
     private var sessionStartEpochMs: Long = 0L
 
     @Volatile
@@ -107,7 +109,7 @@ class LiveTranslateForegroundService : Service() {
                 clickThrough = LiveSessionStateBus.clickThrough.value,
             )
             overlayController.showToastBanner("🤖 Đã chuyển sang: $nextModel")
-            LiveSessionStateBus.log("🤖 Đổi model nhanh -> $nextModel")
+            LiveSessionStateBus.log("🤖 Đổi model -> $nextModel")
         }
 
         override fun onSwitchMode() {
@@ -127,7 +129,7 @@ class LiveTranslateForegroundService : Service() {
                 clickThrough = LiveSessionStateBus.clickThrough.value,
             )
             overlayController.showToastBanner("🔄 Chế độ: ${nextMode.titleVi}")
-            LiveSessionStateBus.log("🔄 Chuyển nhanh sang: ${nextMode.titleVi}")
+            LiveSessionStateBus.log("🔄 Chuyển sang: ${nextMode.titleVi}")
             restartCaptureLoopOnly(nextMode)
         }
 
@@ -188,10 +190,6 @@ class LiveTranslateForegroundService : Service() {
                     clickThrough = cfg.overlayClickThrough,
                 )
                 overlayController.showOrUpdateRegionGuide(cfg.ocrRegion, LiveSessionStateBus.showRegionBox.value)
-                ttsSpeaker.baseSpeed = cfg.ttsBaseSpeed
-                ttsSpeaker.basePitch = cfg.ttsPitch
-                ttsSpeaker.selectedVoiceName = cfg.ttsVoiceName
-                ttsSpeaker.enableDucking = cfg.enableAudioDucking
             }
             ACTION_STOP -> {
                 stopLiveSession()
@@ -224,23 +222,19 @@ class LiveTranslateForegroundService : Service() {
         cachedConfig = cfg
         geminiClient.clearContext()
         deduplicator.reset()
+        latestTranslateToken.incrementAndGet()
         sessionStartEpochMs = System.currentTimeMillis()
-
-        ttsSpeaker.baseSpeed = cfg.ttsBaseSpeed
-        ttsSpeaker.basePitch = cfg.ttsPitch
-        ttsSpeaker.selectedVoiceName = cfg.ttsVoiceName
-        ttsSpeaker.enableDucking = cfg.enableAudioDucking
 
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val proj = mpm.getMediaProjection(resultCode, resultData)
         if (proj == null) {
-            LiveSessionStateBus.log("❌ Không nhận được quyền MediaProjection từ hệ thống.")
+            LiveSessionStateBus.log("❌ Không nhận được quyền MediaProjection.")
             stopSelf()
             return
         }
         val cb = object : MediaProjection.Callback() {
             override fun onStop() {
-                LiveSessionStateBus.log("⏹ Hệ thống đã dừng phiên ghi màn hình.")
+                LiveSessionStateBus.log("⏹ Hệ thống đã dừng ghi màn hình.")
                 stopLiveSession()
                 stopSelf()
             }
@@ -252,7 +246,7 @@ class LiveTranslateForegroundService : Service() {
         overlayController.showSubtitleOverlay(cfg)
         overlayController.showVerticalToolbar(cfg, toolbarCallbacks)
         LiveSessionStateBus.setRunning(true)
-        LiveSessionStateBus.log("🚀 Đã bật Dịch Trực Tiếp (${cfg.captureMode.titleVi}) -> ${cfg.targetLanguage}")
+        LiveSessionStateBus.log("🚀 Vietsub đang chạy (${cfg.captureMode.titleVi}) -> ${cfg.targetLanguage}")
 
         restartCaptureLoopOnly(cfg.captureMode)
     }
@@ -262,9 +256,10 @@ class LiveTranslateForegroundService : Service() {
         LiveSessionStateBus.setPaused(nextPaused)
         if (nextPaused) {
             ttsSpeaker.stopImmediately()
-            LiveSessionStateBus.log("⏸ Đã tạm dừng dịch trực tiếp.")
+            latestTranslateToken.incrementAndGet()
+            LiveSessionStateBus.log("⏸ Đã tạm dừng dịch.")
         } else {
-            LiveSessionStateBus.log("▶ Tiếp tục dịch trực tiếp.")
+            LiveSessionStateBus.log("▶ Tiếp tục dịch.")
         }
         overlayController.updateToolbarState(
             paused = nextPaused,
@@ -284,6 +279,7 @@ class LiveTranslateForegroundService : Service() {
         runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null
+        latestTranslateToken.incrementAndGet()
 
         captureJob = serviceScope.launch {
             if (mode == CaptureMode.SCREEN_OCR) {
@@ -298,6 +294,11 @@ class LiveTranslateForegroundService : Service() {
         var currentLangKey = ""
         var recognizer: TextRecognizer? = null
         var prevLumaSample: ByteArray? = null
+
+        // Debounce OCR: chỉ dịch khi chữ đã ổn định giữa 2 nhịp quét
+        var pendingRawText: String? = null
+        var pendingSinceMs: Long = 0L
+        val stableThresholdMs = 90L
 
         try {
             val dm = resources.displayMetrics
@@ -323,7 +324,8 @@ class LiveTranslateForegroundService : Service() {
                 val intervalMs = (1000f / cfg.sampleFps.coerceIn(1.0f, 8.0f)).toLong()
 
                 if (LiveSessionStateBus.isPaused.value) {
-                    delay(250L)
+                    pendingRawText = null
+                    delay(200L)
                     continue
                 }
 
@@ -338,7 +340,7 @@ class LiveTranslateForegroundService : Service() {
                     try {
                         val currLuma = sampleBitmapLuma(cropBmp)
                         val diff = TextDeduplicator.meanLumaDifference(prevLumaSample, currLuma)
-                        if (diff >= 2.3) {
+                        if (diff >= 1.5) {
                             prevLumaSample = currLuma
                             val inputImg = InputImage.fromBitmap(cropBmp, 0)
                             val visionText = recognizer.process(inputImg).await()
@@ -347,9 +349,22 @@ class LiveTranslateForegroundService : Service() {
                                 .joinToString(" ") { it.text.trim() }
                                 .trim()
 
-                            val freshLine = deduplicator.filterNewSubtitle(rawText)
-                            if (!freshLine.isNullOrBlank()) {
-                                translateAndEmitText(freshLine, cfg)
+                            if (rawText.isBlank()) {
+                                pendingRawText = null
+                            } else {
+                                val nowMs = System.currentTimeMillis()
+                                if (rawText == pendingRawText) {
+                                    if (nowMs - pendingSinceMs >= stableThresholdMs) {
+                                        val freshLine = deduplicator.filterNewSubtitle(rawText)
+                                        if (!freshLine.isNullOrBlank()) {
+                                            translateAndEmitText(freshLine, cfg)
+                                            pendingRawText = null
+                                        }
+                                    }
+                                } else {
+                                    pendingRawText = rawText
+                                    pendingSinceMs = nowMs
+                                }
                             }
                         }
                     } finally {
@@ -367,10 +382,6 @@ class LiveTranslateForegroundService : Service() {
         }
     }
 
-    /**
-     * Memory-optimized cropped screen capture: slices ONLY the target vertical row band [y .. y+h]
-     * from the ImageReader ByteBuffer instead of allocating a full-screen 10MB Bitmap per frame.
-     */
     private fun acquireCroppedScreenBitmap(reader: ImageReader, cfg: LiveConfig): Bitmap? {
         val image = reader.acquireLatestImage() ?: return null
         try {
@@ -398,7 +409,6 @@ class LiveTranslateForegroundService : Service() {
                 return cropped
             }
 
-            // Fallback if row padding differs on the final row
             buffer.rewind()
             val fullBmp = Bitmap.createBitmap(fullStrideW, image.height, Bitmap.Config.ARGB_8888)
             fullBmp.copyPixelsFromBuffer(buffer)
@@ -439,10 +449,9 @@ class LiveTranslateForegroundService : Service() {
                 TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
             sourceLang.contains("Hàn", ignoreCase = true) ->
                 TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build())
-            sourceLang.contains("Anh", ignoreCase = true) || sourceLang.contains("Pháp", ignoreCase = true) ->
+            sourceLang.contains("Anh", ignoreCase = true) ->
                 TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
             else ->
-                // Chinese recognizer handles both Chinese (Douyin/Bilibili) and Latin characters!
                 TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
         }
     }
@@ -451,7 +460,7 @@ class LiveTranslateForegroundService : Service() {
     private suspend fun runInternalAudioLoop() {
         val proj = mediaProjection ?: return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            LiveSessionStateBus.log("❌ Thu âm nội bộ cần Android 10 (API 29) trở lên.")
+            LiveSessionStateBus.log("❌ Thu âm nội bộ cần Android 10 trở lên.")
             return
         }
 
@@ -475,207 +484,4 @@ class LiveTranslateForegroundService : Service() {
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setSampleRate(sampleRate)
                     .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBuf * 2)
-            .build()
-
-        audioRecord = record
-        record.startRecording()
-        LiveSessionStateBus.log("🔊 Đang thu âm thanh nội bộ từ ứng dụng phát video (16kHz Mono)...")
-
-        val frameSamples = 1600 // 100ms at 16kHz
-        val shortBuf = ShortArray(frameSamples)
-        val byteChunk = ByteArrayOutputStream()
-        var speechSec = 0.0
-        var silenceSec = 0.0
-
-        try {
-            while (serviceScope.isActive && LiveSessionStateBus.isRunning.value) {
-                if (LiveSessionStateBus.isPaused.value) {
-                    delay(200L)
-                    continue
-                }
-
-                val readCount = record.read(shortBuf, 0, frameSamples)
-                if (readCount <= 0) {
-                    delay(30L)
-                    continue
-                }
-
-                // Anti-feedback gate: ignore internal audio frames while our own TTS is speaking
-                if (isTtsSpeaking.get()) {
-                    continue
-                }
-
-                val rms = WavAudioEncoder.calculateRms(shortBuf, readCount)
-                val frameDur = readCount.toDouble() / sampleRate.toDouble()
-
-                if (rms >= 300.0) {
-                    appendShortsLittleEndian(byteChunk, shortBuf, readCount)
-                    speechSec += frameDur
-                    silenceSec = 0.0
-                } else if (speechSec > 0.0) {
-                    appendShortsLittleEndian(byteChunk, shortBuf, readCount)
-                    silenceSec += frameDur
-                }
-
-                val shouldFlush = speechSec >= 4.6 || (speechSec >= 1.4 && silenceSec >= 0.45)
-                if (shouldFlush && byteChunk.size() > 0) {
-                    val pcmBytes = byteChunk.toByteArray()
-                    byteChunk.reset()
-                    speechSec = 0.0
-                    silenceSec = 0.0
-
-                    val cfg = settingsRepo.loadConfig()
-                    val wavBytes = WavAudioEncoder.encodePcm16ToWavBytes(pcmBytes, sampleRate, 1)
-                    serviceScope.launch(Dispatchers.IO) {
-                        val res = geminiClient.translateAudioWav(wavBytes, cfg)
-                        res.onSuccess { item ->
-                            if (item.translatedText.isNotBlank()) {
-                                onTranslationReady(
-                                    item.sourceText.ifBlank { "🎵 (Âm thanh trực tiếp)" },
-                                    item.translatedText,
-                                    cfg
-                                )
-                            }
-                        }.onFailure { err ->
-                            LiveSessionStateBus.log("⚠️ Lỗi dịch Audio: ${err.message}")
-                        }
-                    }
-                }
-            }
-        } finally {
-            runCatching { record.stop() }
-            runCatching { record.release() }
-            audioRecord = null
-        }
-    }
-
-    private fun appendShortsLittleEndian(out: ByteArrayOutputStream, samples: ShortArray, count: Int) {
-        for (i in 0 until count) {
-            val v = samples[i].toInt()
-            out.write(v and 0xFF)
-            out.write((v shr 8) and 0xFF)
-        }
-    }
-
-    private fun translateAndEmitText(sourceText: String, cfg: LiveConfig) {
-        serviceScope.launch(Dispatchers.IO) {
-            val res = geminiClient.translateSubtitleText(sourceText, cfg)
-            res.onSuccess { translated ->
-                if (translated.isNotBlank()) {
-                    onTranslationReady(sourceText, translated, cfg)
-                }
-            }.onFailure { err ->
-                LiveSessionStateBus.log("⚠️ Lỗi Gemini API: ${err.message}")
-            }
-        }
-    }
-
-    private fun onTranslationReady(sourceText: String, translatedText: String, cfg: LiveConfig) {
-        val elapsed = (System.currentTimeMillis() - sessionStartEpochMs).coerceAtLeast(0L)
-        LiveSessionStateBus.publishCue(sourceText, translatedText, elapsed)
-        overlayController.updateSubtitles(sourceText, translatedText)
-        if (cfg.enableTtsDubbing && !LiveSessionStateBus.isPaused.value) {
-            ttsSpeaker.enqueueSpeech(translatedText, cfg.targetLanguage)
-        }
-    }
-
-    private fun stopCaptureResources() {
-        captureJob?.cancel()
-        captureJob = null
-        ttsSpeaker.stopImmediately()
-        runCatching { virtualDisplay?.release() }
-        virtualDisplay = null
-        runCatching { imageReader?.close() }
-        imageReader = null
-        runCatching { audioRecord?.stop() }
-        runCatching { audioRecord?.release() }
-        audioRecord = null
-        projectionCallback?.let { cb ->
-            runCatching { mediaProjection?.unregisterCallback(cb) }
-        }
-        projectionCallback = null
-        runCatching { mediaProjection?.stop() }
-        mediaProjection = null
-    }
-
-    private fun stopLiveSession() {
-        stopCaptureResources()
-        overlayController.hideAll()
-        LiveSessionStateBus.setRunning(false)
-        LiveSessionStateBus.log("⏹ Đã dừng phiên dịch trực tiếp & trả lại âm lượng gốc.")
-    }
-
-    override fun onDestroy() {
-        stopLiveSession()
-        ttsSpeaker.shutdown()
-        serviceScope.cancel()
-        super.onDestroy()
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                CHANNEL_ID,
-                "V-Translate Dịch Trực Tiếp",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(ch)
-        }
-    }
-
-    private fun buildForegroundNotification(): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val pauseIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, LiveTranslateForegroundService::class.java).apply { action = ACTION_TOGGLE_PAUSE },
-            PendingIntent.FLAG_IMMUTABLE
-        )
-        val lockIntent = PendingIntent.getService(
-            this,
-            2,
-            Intent(this, LiveTranslateForegroundService::class.java).apply { action = ACTION_TOGGLE_CLICK_THROUGH },
-            PendingIntent.FLAG_IMMUTABLE
-        )
-        val stopIntent = PendingIntent.getService(
-            this,
-            3,
-            Intent(this, LiveTranslateForegroundService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("V-Translate Live đang hoạt động")
-            .setContentText("Đang dịch & lồng tiếng trực tiếp trên màn hình")
-            .setContentIntent(openIntent)
-            .setOngoing(true)
-            .addAction(0, "Tạm dừng/Tiếp", pauseIntent)
-            .addAction(0, "Khóa/Mở chạm", lockIntent)
-            .addAction(0, "Dừng", stopIntent)
-            .build()
-    }
-
-    companion object {
-        const val CHANNEL_ID = "vtranslate_live_channel"
-        const val NOTIFICATION_ID = 1008
-        const val ACTION_START = "com.vtranslate.live.ACTION_START"
-        const val ACTION_TOGGLE_PAUSE = "com.vtranslate.live.ACTION_TOGGLE_PAUSE"
-        const val ACTION_TOGGLE_CLICK_THROUGH = "com.vtranslate.live.ACTION_TOGGLE_CLICK_THROUGH"
-        const val ACTION_REFRESH_STYLE = "com.vtranslate.live.ACTION_REFRESH_STYLE"
-        const val ACTION_STOP = "com.vtranslate.live.ACTION_STOP"
-        const val EXTRA_RESULT_CODE = "extra_result_code"
-        const val EXTRA_RESULT_DATA = "extra_result_data"
-    }
-}
+                    .bu
