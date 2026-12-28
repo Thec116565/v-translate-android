@@ -1,3 +1,4 @@
+
 # V-Translate Live Android (Ứng Dụng Độc Lập Cho Android)
 
 Ứng dụng Android Native (**Kotlin + Jetpack Compose Material 3**) chuyên dịch trực tiếp phụ đề nổi & lồng tiếng AI theo thời gian thực khi bạn lướt xem **Douyin, TikTok, Bilibili, YouTube, Kuaishou, Xiaohongshu** hoặc bất kỳ trình duyệt/ứng dụng phát video nào trên điện thoại Android (Android 10+ / API 29+).
