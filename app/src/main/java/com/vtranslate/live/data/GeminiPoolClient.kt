@@ -15,20 +15,17 @@ import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Google AI Studio Gemini Pool REST Client for Android with:
- * - Automatic multi-key and Flash model rotation on HTTP 429 quota limits
- * - 5-line Sliding Context Window for accurate pronouns & natural Vietnamese dubbing
- * - 1-Hop Inline Audio (WAV -> Translated JSON) and Text Translation
- *
- * OCR subtitle translation uses free Google Translate endpoints (no API key, no 429).
+ * Client dịch phụ đề OCR:
+ * Google Translate (dịch thô) -> NarrowContextEngine (hậu kỳ theo ngữ cảnh 5 câu)
+ * Không cần API key cho chế độ OCR. Chế độ âm thanh vẫn dùng Gemini nếu có key.
  */
 class GeminiPoolClient {
 
     data class AudioTranslationResult(val sourceText: String, val translatedText: String)
 
-    private val cooldownMap = ConcurrentHashMap<String, Long>() // "key|model" -> readyAtEpochMs
+    private val cooldownMap = ConcurrentHashMap<String, Long>()
     private val slidingContext = ArrayDeque<Pair<String, String>>()
-    private val translationCache = LruCache<String, String>(300)
+    private val translationCache = LruCache<String, String>(500)
 
     private val googleThrottleLock = Any()
     private var lastGoogleRequestAt = 0L
@@ -36,6 +33,12 @@ class GeminiPoolClient {
     @Synchronized
     fun clearContext() {
         slidingContext.clear()
+        translationCache.evictAll()
+    }
+
+    @Synchronized
+    private fun snapshotContext(): List<Pair<String, String>> {
+        return slidingContext.toList()
     }
 
     @Synchronized
@@ -70,11 +73,7 @@ class GeminiPoolClient {
         for (model in models) {
             for (key in keys) {
                 val readyAt = cooldownMap["$key|$model"] ?: 0L
-                if (now >= readyAt) {
-                    active.add(key to model)
-                } else {
-                    cooling.add(key to model)
-                }
+                if (now >= readyAt) active.add(key to model) else cooling.add(key to model)
             }
         }
         return active + cooling
@@ -129,32 +128,48 @@ class GeminiPoolClient {
         val text = sourceText.trim()
         if (text.isEmpty()) return Result.success("")
 
+        val ctx = snapshotContext()
+        val analysis = NarrowContextEngine.analyze(text, ctx)
+
+        // 1) Trúng bộ nhớ cụm từ -> trả ngay, không cần mạng
+        analysis.directLocalHit?.let { local ->
+            appendContext(analysis.cleanedSource, local)
+            return Result.success(local)
+        }
+
         val src = normalizeSourceLang(cfg.sourceLanguage)
         val dst = normalizeTargetLang(cfg.targetLanguage)
-        val cacheKey = "$src|$dst|$text"
+        val cacheKey = "final|$src|$dst|${analysis.scene}|${analysis.addresseePronoun}|${analysis.speakerPronoun}|${analysis.cleanedSource}"
 
         translationCache.get(cacheKey)?.let { cached ->
+            appendContext(analysis.cleanedSource, cached)
             return Result.success(cached)
         }
 
-        throttleGoogle(250L)
-
-        var translated: String? = null
+        // 2) Google Translate bản dịch thô
+        throttleGoogle(120L)
+        var raw: String? = null
         for (variant in intArrayOf(1, 2, 3)) {
-            val candidate = requestGoogleTranslate(text, src, dst, variant)
-            if (isValidTranslation(text, candidate, dst)) {
-                translated = candidate
+            val candidate = requestGoogleTranslate(analysis.cleanedSource, src, dst, variant)
+            if (isValidTranslation(analysis.cleanedSource, candidate, dst)) {
+                raw = candidate
                 break
             }
-            if (variant < 3) sleepQuietly(150L)
+            if (variant < 3) sleepQuietly(80L)
         }
 
-        return if (translated != null) {
-            appendContext(text, translated)
-            translationCache.put(cacheKey, translated)
-            Result.success(translated)
+        // 3) Hậu kỳ bằng narrow AI theo ngữ cảnh
+        val finalOut = raw?.let { NarrowContextEngine.postProcess(it, analysis) }
+
+        return if (!finalOut.isNullOrBlank()) {
+            appendContext(analysis.cleanedSource, finalOut)
+            translationCache.put(cacheKey, finalOut)
+            if (analysis.cleanedSource.length in 2..20) {
+                NarrowContextEngine.learnPhrase(analysis.cleanedSource, finalOut)
+            }
+            Result.success(finalOut)
         } else {
-            Result.failure(RuntimeException("Google Translate không phản hồi. Thử Wi-Fi hoặc đổi mạng 4G."))
+            Result.failure(RuntimeException("Không dịch được câu này. Kiểm tra mạng."))
         }
     }
 
@@ -216,16 +231,12 @@ class GeminiPoolClient {
         return when {
             l.isEmpty() || l.contains("auto") || l.contains("tự động") || l.contains("tu dong") -> "auto"
             l.contains("zh-tw") || l.contains("zh-hk") || l.contains("zh-hant") ||
-                l.contains("phồn") || l.contains("phon") || l.contains("truyền thống") ||
-                l.contains("truyen thong") || l.contains("traditional") -> "zh-TW"
+                l.contains("phồn") || l.contains("traditional") -> "zh-TW"
             l.contains("zh") || l.contains("chinese") || l.contains("trung") ||
-                l.contains("中文") || l.contains("hán tự") -> "zh-CN"
-            l.contains("japanese") || l.contains("nhật") || l.contains("nhat") ||
-                l == "ja" || l.startsWith("ja-") -> "ja"
-            l.contains("korean") || l.contains("hàn") || l.contains("han quoc") ||
-                l == "ko" || l.startsWith("ko-") -> "ko"
-            l.contains("english") || l.contains("tiếng anh") || l.contains("tieng anh") ||
-                l == "en" || l.startsWith("en-") -> "en"
+                l.contains("中文") -> "zh-CN"
+            l.contains("japanese") || l.contains("nhật") || l == "ja" -> "ja"
+            l.contains("korean") || l.contains("hàn") || l == "ko" -> "ko"
+            l.contains("english") || l.contains("tiếng anh") || l == "en" -> "en"
             else -> "auto"
         }
     }
@@ -233,23 +244,17 @@ class GeminiPoolClient {
     private fun normalizeTargetLang(lang: String): String {
         val l = lang.trim().lowercase()
         return when {
-            l.contains("việt") || l.contains("viet") || l == "vi" ||
-                l.startsWith("vi-") || l.contains("vn") -> "vi"
-            l.contains("zh-tw") || l.contains("zh-hk") || l.contains("zh-hant") ||
-                l.contains("phồn") || l.contains("traditional") -> "zh-TW"
-            l.contains("zh") || l.contains("chinese") || l.contains("trung") ||
-                l.contains("中文") -> "zh-CN"
-            l.contains("japanese") || l.contains("nhật") ||
-                l == "ja" || l.startsWith("ja-") -> "ja"
-            l.contains("korean") || l.contains("hàn") ||
-                l == "ko" || l.startsWith("ko-") -> "ko"
-            l.contains("english") || l.contains("tiếng anh") || l.contains("tieng anh") ||
-                l == "en" || l.startsWith("en-") -> "en"
+            l.contains("việt") || l.contains("viet") || l == "vi" || l.contains("vn") -> "vi"
+            l.contains("zh-tw") || l.contains("phồn") -> "zh-TW"
+            l.contains("zh") || l.contains("chinese") || l.contains("trung") -> "zh-CN"
+            l.contains("japanese") || l.contains("nhật") || l == "ja" -> "ja"
+            l.contains("korean") || l.contains("hàn") || l == "ko" -> "ko"
+            l.contains("english") || l.contains("tiếng anh") || l == "en" -> "en"
             else -> "vi"
         }
     }
 
-    private fun throttleGoogle(minIntervalMs: Long = 250L) {
+    private fun throttleGoogle(minIntervalMs: Long) {
         synchronized(googleThrottleLock) {
             val now = System.currentTimeMillis()
             val wait = minIntervalMs - (now - lastGoogleRequestAt)
@@ -268,10 +273,10 @@ class GeminiPoolClient {
 
     private fun isValidTranslation(source: String, translated: String?, dst: String): Boolean {
         if (translated.isNullOrBlank()) return false
-        if (dst == "vi" && translated.trim() == source.trim() &&
-            source.any { it.code in 0x4E00..0x9FFF }
-        ) {
-            return false
+        val t = translated.trim()
+        if (t == source.trim()) return false
+        if (dst == "vi" && t.any { it.code in 0x4E00..0x9FFF } && source.any { it.code in 0x4E00..0x9FFF }) {
+            if (t == source.trim()) return false
         }
         return true
     }
@@ -293,8 +298,8 @@ class GeminiPoolClient {
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 3_500
-                readTimeout = 6_000
+                connectTimeout = 2_500
+                readTimeout = 4_000
                 setRequestProperty(
                     "User-Agent",
                     "Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36 " +
@@ -354,11 +359,7 @@ class GeminiPoolClient {
                     is String -> sb.append(item)
                     is JSONArray -> {
                         val first = item.opt(0)
-                        if (first is String) {
-                            sb.append(first)
-                        } else {
-                            sb.append(extractFirstString(first))
-                        }
+                        sb.append(if (first is String) first else extractFirstString(first))
                     }
                 }
             }
