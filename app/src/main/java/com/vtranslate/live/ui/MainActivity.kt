@@ -203,18 +203,18 @@ fun VTranslateMainScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
                     Text(
-                        text = "V-Translate Vietsub",
+                        text = "V-Translate Live Android",
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFF38BDF8)
                     )
                     Text(
-                        text = "Dịch Phụ Đề Nổi theo ngữ cảnh (AI hẹp + Google Translate)",
+                        text = "Vietsub ngữ cảnh + AI hẹp + Lồng tiếng (Google Translate & Gemini Audio)",
                         fontSize = 12.sp,
                         color = Color(0xFF94A3B8)
                     )
                     Spacer(modifier = Modifier.height(8.dp))
-                    val tabs = listOf("🔴 Dịch Live", "🔑 API Pool", "🎛 Phụ Đề", "📜 Lịch Sử")
+                    val tabs = listOf("🔴 Dịch Live", "🔑 API Pool", "🎛 Phụ Đề & Giọng", "📜 Lịch Sử")
                     TabRow(selectedTabIndex = selectedTab, containerColor = Color(0xFF1E293B)) {
                         tabs.forEachIndexed { idx, title ->
                             Tab(
@@ -354,7 +354,7 @@ private fun LiveControlTab(
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("▶ BẮT ĐẦU VIETSUB TRỰC TIẾP", color = Color.White, fontWeight = FontWeight.Bold)
+                            Text("▶ BẮT ĐẦU DỊCH TRỰC TIẾP", color = Color.White, fontWeight = FontWeight.Bold)
                         }
                     } else {
                         Button(
@@ -433,5 +433,4 @@ private fun LiveControlTab(
                     }
                 }
 
-                val srcLangs = listOf("Tự động nhận diện (Auto)", "Tiếng Trung (Douyin/Bilibili)", "Tiếng Anh", "Tiếng Nhật", "Tiếng Hàn")
-                Text("
+                val srcLangs = listOf("Tự động nhận diện (Auto)", "Tiếng Trung (Douyin/Bilibili)", "Tiếng Anh", "Tiếng Nhật", "Tiếng Hàn
