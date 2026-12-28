@@ -1,5 +1,4 @@
 package com.vtranslate.live.service
-
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Notification
@@ -54,12 +53,6 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Dịch phụ đề trực tiếp kiểu Vietsub:
- * - OCR màn hình (ML Kit) + debounce ổn định chữ + latest-wins
- * - Google Translate thô + NarrowContextEngine hậu kỳ theo ngữ cảnh 5 câu
- * - Không dùng TTS để giữ tốc độ và hiển thị phụ đề chữ mượt
- */
 class LiveTranslateForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -160,14 +153,16 @@ class LiveTranslateForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        val safeIntent = intent ?: return START_NOT_STICKY
+
+        when (safeIntent.action) {
             ACTION_START -> {
-                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val resultCode = safeIntent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                    safeIntent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
                 } else {
                     @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                    safeIntent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
                 if (resultCode == Activity.RESULT_OK && resultData != null) {
                     startLiveSession(resultCode, resultData)
@@ -190,6 +185,10 @@ class LiveTranslateForegroundService : Service() {
                     clickThrough = cfg.overlayClickThrough,
                 )
                 overlayController.showOrUpdateRegionGuide(cfg.ocrRegion, LiveSessionStateBus.showRegionBox.value)
+                ttsSpeaker.baseSpeed = cfg.ttsBaseSpeed
+                ttsSpeaker.basePitch = cfg.ttsPitch
+                ttsSpeaker.selectedVoiceName = cfg.ttsVoiceName
+                ttsSpeaker.enableDucking = cfg.enableAudioDucking
             }
             ACTION_STOP -> {
                 stopLiveSession()
@@ -225,6 +224,11 @@ class LiveTranslateForegroundService : Service() {
         latestTranslateToken.incrementAndGet()
         sessionStartEpochMs = System.currentTimeMillis()
 
+        ttsSpeaker.baseSpeed = cfg.ttsBaseSpeed
+        ttsSpeaker.basePitch = cfg.ttsPitch
+        ttsSpeaker.selectedVoiceName = cfg.ttsVoiceName
+        ttsSpeaker.enableDucking = cfg.enableAudioDucking
+
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val proj = mpm.getMediaProjection(resultCode, resultData)
         if (proj == null) {
@@ -246,7 +250,7 @@ class LiveTranslateForegroundService : Service() {
         overlayController.showSubtitleOverlay(cfg)
         overlayController.showVerticalToolbar(cfg, toolbarCallbacks)
         LiveSessionStateBus.setRunning(true)
-        LiveSessionStateBus.log("🚀 Vietsub đang chạy (${cfg.captureMode.titleVi}) -> ${cfg.targetLanguage}")
+        LiveSessionStateBus.log("🚀 Đã bật Dịch Trực Tiếp (${cfg.captureMode.titleVi}) -> ${cfg.targetLanguage}")
 
         restartCaptureLoopOnly(cfg.captureMode)
     }
@@ -295,7 +299,6 @@ class LiveTranslateForegroundService : Service() {
         var recognizer: TextRecognizer? = null
         var prevLumaSample: ByteArray? = null
 
-        // Debounce OCR: chỉ dịch khi chữ đã ổn định giữa 2 nhịp quét
         var pendingRawText: String? = null
         var pendingSinceMs: Long = 0L
         val stableThresholdMs = 90L
@@ -480,8 +483,4 @@ class LiveTranslateForegroundService : Service() {
         val record = AudioRecord.Builder()
             .setAudioPlaybackCaptureConfig(playbackConfig)
             .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                    .bu
+                AudioFormat.Buil
