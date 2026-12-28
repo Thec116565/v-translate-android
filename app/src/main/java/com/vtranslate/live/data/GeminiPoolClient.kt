@@ -14,11 +14,6 @@ import java.net.URLEncoder
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 
-/**
- * Client dịch phụ đề OCR:
- * Google Translate (dịch thô) -> NarrowContextEngine (hậu kỳ theo ngữ cảnh 5 câu)
- * Không cần API key cho chế độ OCR. Chế độ âm thanh vẫn dùng Gemini nếu có key.
- */
 class GeminiPoolClient {
 
     data class AudioTranslationResult(val sourceText: String, val translatedText: String)
@@ -131,7 +126,6 @@ class GeminiPoolClient {
         val ctx = snapshotContext()
         val analysis = NarrowContextEngine.analyze(text, ctx)
 
-        // 1) Trúng bộ nhớ cụm từ -> trả ngay, không cần mạng
         analysis.directLocalHit?.let { local ->
             appendContext(analysis.cleanedSource, local)
             return Result.success(local)
@@ -146,19 +140,13 @@ class GeminiPoolClient {
             return Result.success(cached)
         }
 
-        // 2) Google Translate bản dịch thô
-        throttleGoogle(120L)
-        var raw: String? = null
-        for (variant in intArrayOf(1, 2, 3)) {
-            val candidate = requestGoogleTranslate(analysis.cleanedSource, src, dst, variant)
-            if (isValidTranslation(analysis.cleanedSource, candidate, dst)) {
-                raw = candidate
-                break
-            }
-            if (variant < 3) sleepQuietly(80L)
+        throttleGoogle(20L)
+
+        var raw = requestGoogleTranslate(analysis.cleanedSource, src, dst, 1)
+        if (raw.isNullOrBlank()) {
+            raw = requestGoogleTranslate(analysis.cleanedSource, src, dst, 2)
         }
 
-        // 3) Hậu kỳ bằng narrow AI theo ngữ cảnh
         val finalOut = raw?.let { NarrowContextEngine.postProcess(it, analysis) }
 
         return if (!finalOut.isNullOrBlank()) {
@@ -169,11 +157,10 @@ class GeminiPoolClient {
             }
             Result.success(finalOut)
         } else {
-            Result.failure(RuntimeException("Không dịch được câu này. Kiểm tra mạng."))
+            Result.failure(RuntimeException("Không dịch được câu này."))
         }
     }
-
-    fun translateAudioWav(wavBytes: ByteArray, cfg: LiveConfig): Result<AudioTranslationResult> {
+        fun translateAudioWav(wavBytes: ByteArray, cfg: LiveConfig): Result<AudioTranslationResult> {
         val candidates = buildCandidatePairs(cfg)
         if (candidates.isEmpty()) {
             return Result.failure(IllegalStateException("Chưa nhập Google AI Studio API Key."))
@@ -290,16 +277,15 @@ class GeminiPoolClient {
         val encoded = URLEncoder.encode(text, "UTF-8").replace("+", "%20")
         val urlStr = when (variant) {
             1 -> "https://translate.google.com/translate_a/single?client=gtx&sl=$src&tl=$dst&dt=t&q=$encoded"
-            2 -> "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=$src&tl=$dst&q=$encoded"
-            else -> "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$src&tl=$dst&dt=t&q=$encoded"
+            else -> "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=$src&tl=$dst&q=$encoded"
         }
 
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 2_500
-                readTimeout = 4_000
+                connectTimeout = 1_200
+                readTimeout = 1_500
                 setRequestProperty(
                     "User-Agent",
                     "Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36 " +
