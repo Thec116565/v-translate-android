@@ -31,6 +31,9 @@ class SettingsRepository(context: Context) {
             savedPref
         }
 
+        // Tăng tốc độ quét OCR mặc định lên 6 FPS để bắt kịp phụ đề nhanh
+        val sampleFps = prefs.getFloat("sample_fps", 6.0f).coerceAtLeast(4.5f)
+
         return LiveConfig(
             apiKeys = keys,
             preferredModel = cleanPref,
@@ -39,17 +42,18 @@ class SettingsRepository(context: Context) {
                 listOf("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview")
             },
             captureMode = CaptureMode.fromId(prefs.getString("capture_mode", CaptureMode.SCREEN_OCR.id)),
-            sourceLanguage = prefs.getString("source_lang", "Tự động nhận diện (Auto)") ?: "Tự động nhận diện (Auto)",
+            sourceLanguage = prefs.getString("source_lang", "Tiếng Trung (Douyin/Bilibili)") ?: "Tiếng Trung (Douyin/Bilibili)",
             targetLanguage = prefs.getString("target_lang", "Tiếng Việt") ?: "Tiếng Việt",
-            sampleFps = prefs.getFloat("sample_fps", 3.5f),
+            sampleFps = sampleFps,
             ocrRegion = OcrRegionPct(
                 leftPct = prefs.getFloat("ocr_left", 0.06f),
                 topPct = prefs.getFloat("ocr_top", 0.68f),
                 rightPct = prefs.getFloat("ocr_right", 0.94f),
                 bottomPct = prefs.getFloat("ocr_bottom", 0.88f),
             ),
-            enableTtsDubbing = prefs.getBoolean("enable_tts", true),
-            enableAudioDucking = prefs.getBoolean("enable_ducking", true),
+            // Tắt hẳn TTS để chạy chế độ Vietsub thuần
+            enableTtsDubbing = false,
+            enableAudioDucking = false,
             ttsBaseSpeed = prefs.getFloat("tts_speed", 1.15f),
             ttsPitch = prefs.getFloat("tts_pitch", 1.0f),
             ttsVoiceName = prefs.getString("tts_voice_name", "") ?: "",
@@ -74,8 +78,8 @@ class SettingsRepository(context: Context) {
             .putFloat("ocr_top", cfg.ocrRegion.topPct)
             .putFloat("ocr_right", cfg.ocrRegion.rightPct)
             .putFloat("ocr_bottom", cfg.ocrRegion.bottomPct)
-            .putBoolean("enable_tts", cfg.enableTtsDubbing)
-            .putBoolean("enable_ducking", cfg.enableAudioDucking)
+            .putBoolean("enable_tts", false)
+            .putBoolean("enable_ducking", false)
             .putFloat("tts_speed", cfg.ttsBaseSpeed)
             .putFloat("tts_pitch", cfg.ttsPitch)
             .putString("tts_voice_name", cfg.ttsVoiceName)
