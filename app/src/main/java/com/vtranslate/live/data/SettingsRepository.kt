@@ -31,7 +31,6 @@ class SettingsRepository(context: Context) {
             savedPref
         }
 
-        // Tăng tốc độ quét OCR mặc định lên 6 FPS để bắt kịp phụ đề nhanh
         val sampleFps = prefs.getFloat("sample_fps", 6.0f).coerceAtLeast(4.5f)
 
         return LiveConfig(
@@ -51,9 +50,9 @@ class SettingsRepository(context: Context) {
                 rightPct = prefs.getFloat("ocr_right", 0.94f),
                 bottomPct = prefs.getFloat("ocr_bottom", 0.88f),
             ),
-            // Tắt hẳn TTS để chạy chế độ Vietsub thuần
-            enableTtsDubbing = false,
-            enableAudioDucking = false,
+            // Mặc định tắt TTS để ưu tiên tốc độ Vietsub, nhưng vẫn bật/tắt được trong app
+            enableTtsDubbing = prefs.getBoolean("enable_tts", false),
+            enableAudioDucking = prefs.getBoolean("enable_ducking", false),
             ttsBaseSpeed = prefs.getFloat("tts_speed", 1.15f),
             ttsPitch = prefs.getFloat("tts_pitch", 1.0f),
             ttsVoiceName = prefs.getString("tts_voice_name", "") ?: "",
@@ -78,8 +77,8 @@ class SettingsRepository(context: Context) {
             .putFloat("ocr_top", cfg.ocrRegion.topPct)
             .putFloat("ocr_right", cfg.ocrRegion.rightPct)
             .putFloat("ocr_bottom", cfg.ocrRegion.bottomPct)
-            .putBoolean("enable_tts", false)
-            .putBoolean("enable_ducking", false)
+            .putBoolean("enable_tts", cfg.enableTtsDubbing)
+            .putBoolean("enable_ducking", cfg.enableAudioDucking)
             .putFloat("tts_speed", cfg.ttsBaseSpeed)
             .putFloat("tts_pitch", cfg.ttsPitch)
             .putString("tts_voice_name", cfg.ttsVoiceName)
