@@ -47,7 +47,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -59,10 +58,9 @@ import java.util.concurrent.atomic.AtomicReference
 
 class LiveTranslateForegroundService : Service() {
 
-    private data class OcrEvent(val rawText: String, val requestId: Long, val timestamp: Long)
-
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var captureJob: Job? = null
+    private var translationJob: Job? = null
 
     private lateinit var settingsRepo: SettingsRepository
     private val geminiClient = GeminiPoolClient()
@@ -76,14 +74,9 @@ class LiveTranslateForegroundService : Service() {
     private var audioRecord: AudioRecord? = null
 
     private val isTtsSpeaking = AtomicBoolean(false)
-    private val requestCounter = AtomicLong(0L)
-    private val latestOcrRequestId = AtomicLong(0L)
-    private val lastDisplayedRequestId = AtomicLong(0L)
-    private val lastRawOcrText = AtomicReference("")
-    private val lastRawOcrTime = AtomicLong(0L)
+    private val lastCommittedText = AtomicReference("")
+    private val lastCommitTime = AtomicLong(0L)
     private var sessionStartEpochMs: Long = 0L
-
-    private val ocrEventChannel = Channel<OcrEvent>(Channel.CONFLATED)
 
     @Volatile
     private var cachedConfig: LiveConfig = LiveConfig()
@@ -230,11 +223,8 @@ class LiveTranslateForegroundService : Service() {
     val cfg = settingsRepo.loadConfig()
     cachedConfig = cfg
     geminiClient.clearContext()
-    requestCounter.set(0L)
-    latestOcrRequestId.set(0L)
-    lastDisplayedRequestId.set(0L)
-    lastRawOcrText.set("")
-    lastRawOcrTime.set(0L)
+    lastCommittedText.set("")
+    lastCommitTime.set(0L)
     sessionStartEpochMs = System.currentTimeMillis()
 
     ttsSpeaker.baseSpeed = cfg.ttsBaseSpeed
@@ -288,6 +278,8 @@ private fun handleTogglePause() {
 private fun restartCaptureLoopOnly(mode: CaptureMode) {
     captureJob?.cancel()
     captureJob = null
+    translationJob?.cancel()
+    translationJob = null
     runCatching { virtualDisplay?.release() }
     virtualDisplay = null
     runCatching { imageReader?.close() }
@@ -295,8 +287,6 @@ private fun restartCaptureLoopOnly(mode: CaptureMode) {
     runCatching { audioRecord?.stop() }
     runCatching { audioRecord?.release() }
     audioRecord = null
-
-    while (ocrEventChannel.tryReceive().isSuccess) { /* drain */ }
 
     captureJob = serviceScope.launch {
         if (mode == CaptureMode.SCREEN_OCR) {
@@ -313,10 +303,8 @@ private suspend fun runScreenOcrLoop() {
     val prevLumaRef = AtomicReference<ByteArray?>(null)
     var ocrJob: Job? = null
 
-    lastRawOcrText.set("")
-    lastRawOcrTime.set(0L)
-
-    val workerJob = serviceScope.launch { runTranslationWorker() }
+    lastCommittedText.set("")
+    lastCommitTime.set(0L)
 
     try {
         val dm = resources.displayMetrics
@@ -349,7 +337,7 @@ private suspend fun runScreenOcrLoop() {
             }
 
             if (ocrJob?.isActive == true) {
-                delay(30L)
+                delay(25L)
                 continue
             }
 
@@ -380,11 +368,15 @@ private suspend fun runScreenOcrLoop() {
                         .joinToString(" ") { it.text.trim() }
                         .trim()
 
-                    if (rawText.isNotBlank() && isNewSubtitle(rawText)) {
-                        val id = requestCounter.incrementAndGet()
-                        latestOcrRequestId.set(id)
-                        overlayController.updateSubtitles(rawText, "…")
-                        ocrEventChannel.trySend(OcrEvent(rawText, id, System.currentTimeMillis()))
+                    if (rawText.isNotBlank() && shouldCommitNewSubtitle(rawText)) {
+                        lastCommittedText.set(rawText)
+                        lastCommitTime.set(System.currentTimeMillis())
+
+                        overlayController.updateSubtitles(rawText, "Đang dịch...")
+                        translationJob?.cancel()
+                        translationJob = serviceScope.launch(Dispatchers.IO) {
+                            processSubtitleTranslation(rawText)
+                        }
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
@@ -402,25 +394,24 @@ private suspend fun runScreenOcrLoop() {
     } catch (e: Exception) {
         LiveSessionStateBus.log("⚠️ Lỗi OCR loop: ${e.message}")
     } finally {
-        workerJob.cancel()
         ocrJob?.cancel()
+        translationJob?.cancel()
         recognizer?.close()
     }
 }
 
-private fun isNewSubtitle(text: String): Boolean {
-    val last = lastRawOcrText.get()
-    val lastTime = lastRawOcrTime.get()
+private fun shouldCommitNewSubtitle(text: String): Boolean {
+    val last = lastCommittedText.get()
     val now = System.currentTimeMillis()
-
     if (text == last) return false
-    if (now - lastTime < 120L) return false
+    if (now - lastCommitTime.get() < 90L && countDiff(last, text) < 3) return false
 
-    val diff = countDiff(last, text)
-    if (last.isNotEmpty() && diff < 2 && text.length > 3) return false
-
-    lastRawOcrText.set(text)
-    lastRawOcrTime.set(now)
+    // Bỏ qua nếu OCR đọc hụt vài ký tự của chính câu vừa hiện
+    if (last.isNotEmpty() && last.contains(text) &&
+        now - lastCommitTime.get() < 1500L && text.length < last.length - 1
+    ) {
+        return false
+    }
     return true
 }
 
@@ -433,58 +424,43 @@ private fun countDiff(a: String, b: String): Int {
     return diff
 }
 
-private suspend fun runTranslationWorker() {
-    for (event in ocrEventChannel) {
-        try {
-            val cfg = cachedConfig
-            val ctx = geminiClient.snapshotContext()
-            val analysis = NarrowContextEngine.analyze(event.rawText, ctx)
+private suspend fun processSubtitleTranslation(rawText: String) {
+    val cfg = cachedConfig
+    val ctx = geminiClient.snapshotContext()
+    val analysis = NarrowContextEngine.analyze(rawText, ctx)
 
-            val localHit = analysis.directLocalHit
-            if (localHit != null) {
-                if (event.requestId == latestOcrRequestId.get()) {
-                    lastDisplayedRequestId.set(event.requestId)
-                    geminiClient.appendContext(analysis.cleanedSource, localHit)
-                    val elapsed = (System.currentTimeMillis() - sessionStartEpochMs).coerceAtLeast(0L)
-                    LiveSessionStateBus.publishCue(event.rawText, localHit, elapsed)
-                    overlayController.updateSubtitles(event.rawText, localHit)
-                    if (cfg.enableTtsDubbing && !LiveSessionStateBus.isPaused.value) {
-                        ttsSpeaker.enqueueSpeech(localHit, cfg.targetLanguage)
-                    }
-                }
-                continue
-            }
-
-            val rawResult = geminiClient.translateGoogleRaw(analysis.cleanedSource, cfg)
-            val raw = rawResult.getOrNull()
-            if (raw.isNullOrBlank()) {
-                if (event.requestId == latestOcrRequestId.get()) {
-                    overlayController.updateSubtitles(event.rawText, "[Chưa dịch được]")
-                }
-                continue
-            }
-
-            if (event.requestId == latestOcrRequestId.get()) {
-                overlayController.updateSubtitles(event.rawText, raw)
-            }
-
-            val refined = geminiClient.refineTranslation(raw, event.rawText)
-            val finalOut = refined.ifBlank { raw }
-
-            if (event.requestId == latestOcrRequestId.get()) {
-                lastDisplayedRequestId.set(event.requestId)
-                val elapsed = (System.currentTimeMillis() - sessionStartEpochMs).coerceAtLeast(0L)
-                LiveSessionStateBus.publishCue(event.rawText, finalOut, elapsed)
-                overlayController.updateSubtitles(event.rawText, finalOut)
-                if (cfg.enableTtsDubbing && !LiveSessionStateBus.isPaused.value) {
-                    ttsSpeaker.enqueueSpeech(finalOut, cfg.targetLanguage)
-                }
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            LiveSessionStateBus.log("⚠️ Worker lỗi: ${e.message}")
+    val localHit = analysis.directLocalHit
+    if (localHit != null) {
+        geminiClient.appendContext(analysis.cleanedSource, localHit)
+        val elapsed = (System.currentTimeMillis() - sessionStartEpochMs).coerceAtLeast(0L)
+        LiveSessionStateBus.publishCue(rawText, localHit, elapsed)
+        overlayController.updateSubtitles(rawText, localHit)
+        if (cfg.enableTtsDubbing && !LiveSessionStateBus.isPaused.value) {
+            ttsSpeaker.enqueueSpeech(localHit, cfg.targetLanguage)
         }
+        return
+    }
+
+    val rawResult = geminiClient.translateGoogleRawFast(analysis.cleanedSource, cfg)
+    val raw = rawResult.getOrNull()
+    if (raw.isNullOrBlank()) {
+        overlayController.updateSubtitles(rawText, "[Không dịch được]")
+        return
+    }
+
+    // Hiện ngay bản thô Google Translate
+    overlayController.updateSubtitles(rawText, raw)
+
+    // Hậu kỳ AI hẹp (~1-3ms)
+    val refined = geminiClient.refineTranslation(raw, rawText)
+    val finalOut = refined.ifBlank { raw }
+
+    val elapsed = (System.currentTimeMillis() - sessionStartEpochMs).coerceAtLeast(0L)
+    LiveSessionStateBus.publishCue(rawText, finalOut, elapsed)
+    overlayController.updateSubtitles(rawText, finalOut)
+
+    if (cfg.enableTtsDubbing && !LiveSessionStateBus.isPaused.value) {
+        ttsSpeaker.enqueueSpeech(finalOut, cfg.targetLanguage)
     }
 }
     private fun downscaleForOcr(src: Bitmap): Bitmap {
@@ -685,6 +661,8 @@ private suspend fun runTranslationWorker() {
     private fun stopCaptureResources() {
         captureJob?.cancel()
         captureJob = null
+        translationJob?.cancel()
+        translationJob = null
         ttsSpeaker.stopImmediately()
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
