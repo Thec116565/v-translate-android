@@ -137,18 +137,23 @@ class GeminiPoolClient {
 
         val result = coroutineScope {
             val ch = Channel<String>(Channel.CONFLATED)
-            val jobs = intArrayOf(1, 2, 3).map { variant ->
-                launch(Dispatchers.IO) {
+            val variants = intArrayOf(1, 2, 3)
+            val jobs = mutableListOf<kotlinx.coroutines.Job>()
+            for (variant in variants) {
+                val job = launch(Dispatchers.IO) {
                     val candidate = requestGoogleTranslate(text, src, dst, variant)
-                    if (isValidTranslation(text, candidate, dst)) {
-                        ch.trySend(candidate!!)
+                    if (isValidTranslation(text, candidate, dst) && !candidate.isNullOrBlank()) {
+                        ch.trySend(candidate)
                     }
                 }
+                jobs.add(job)
             }
             val first = withTimeoutOrNull(1600L) {
                 ch.receive()
             }
-            jobs.forEach { it.cancel() }
+            for (j in jobs) {
+                j.cancel()
+            }
             ch.close()
             first
         }
@@ -175,7 +180,7 @@ class GeminiPoolClient {
         return out
     }
 
-    // Dùng cho nơi cần gọi đồng bộ (âm thanh vẫn dùng translateAudioWav)
+    // Dùng cho nơi cần gọi đồng bộ
     fun translateSubtitleText(sourceText: String, cfg: LiveConfig): Result<String> {
         val text = sourceText.trim()
         if (text.isEmpty()) return Result.success("")
@@ -187,19 +192,31 @@ class GeminiPoolClient {
             return Result.success(local)
         }
 
-        val src = if (cleanedSource.any { it.code in 0x4E00..0x9FFF }) "zh-CN" else normalizeSourceLang(cfg.sourceLanguage)
+        val hasCjk = cleanedSource.any { it.code in 0x4E00..0x9FFF }
+        val src = if (hasCjk) "zh-CN" else normalizeSourceLang(cfg.sourceLanguage)
         val dst = normalizeTargetLang(cfg.targetLanguage)
         val cacheKey = "raw|$src|$dst|$cleanedSource"
-        val raw = rawGoogleCache.get(cacheKey)
-            ?: intArrayOf(1, 2, 3).firstNotNullOfOrNull { variant ->
-                val c = requestGoogleTranslate(cleanedSource, src, dst, variant)
-                if (isValidTranslation(cleanedSource, c, dst)) c else null
-            }
-            ?: return Result.failure(RuntimeException("Google Translate không phản hồi."))
 
-        rawGoogleCache.put(cacheKey, raw)
-        val refined = refineTranslation(raw, cleanedSource)
-        return Result.success(refined.ifBlank { raw })
+        var raw: String? = rawGoogleCache.get(cacheKey)
+        if (raw.isNullOrBlank()) {
+            val variants = intArrayOf(1, 2, 3)
+            for (variant in variants) {
+                val c = requestGoogleTranslate(cleanedSource, src, dst, variant)
+                if (isValidTranslation(cleanedSource, c, dst) && !c.isNullOrBlank()) {
+                    raw = c
+                    break
+                }
+            }
+        }
+
+        val rawFinal = raw
+        if (rawFinal.isNullOrBlank()) {
+            return Result.failure(RuntimeException("Google Translate không phản hồi."))
+        }
+
+        rawGoogleCache.put(cacheKey, rawFinal)
+        val refined = refineTranslation(rawFinal, cleanedSource)
+        return Result.success(refined.ifBlank { rawFinal })
     }
         fun translateAudioWav(wavBytes: ByteArray, cfg: LiveConfig): Result<AudioTranslationResult> {
         val candidates = buildCandidatePairs(cfg)
