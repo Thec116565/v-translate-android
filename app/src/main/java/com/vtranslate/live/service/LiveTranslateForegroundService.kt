@@ -11,10 +11,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
-import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -57,6 +53,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -69,7 +66,7 @@ class LiveTranslateForegroundService : Service() {
     private var translationJob: Job? = null
 
     private lateinit var settingsRepo: SettingsRepository
-    private val geminiClient = GeminiPoolClient()
+    private lateinit var geminiClient: GeminiPoolClient
     private lateinit var overlayController: FloatingOverlayController
     private lateinit var ttsSpeaker: TtsAudioDuckerSpeaker
 
@@ -161,6 +158,7 @@ class LiveTranslateForegroundService : Service() {
         ttsSpeaker = TtsAudioDuckerSpeaker(this) { speaking ->
             isTtsSpeaking.set(speaking)
         }
+        geminiClient = GeminiPoolClient(applicationContext)
         createNotificationChannel()
     }
 
@@ -272,6 +270,8 @@ private fun handleTogglePause() {
     LiveSessionStateBus.setPaused(nextPaused)
     if (nextPaused) {
         ttsSpeaker.stopImmediately()
+        translationJob?.cancel()
+        translationJob = null
         LiveSessionStateBus.log("⏸ Đã tạm dừng dịch.")
     } else {
         LiveSessionStateBus.log("▶ Tiếp tục dịch.")
@@ -312,6 +312,7 @@ private fun restartCaptureLoopOnly(mode: CaptureMode) {
 
 private suspend fun runScreenOcrLoop() {
     val prevLumaRef = AtomicReference<ByteArray?>(null)
+    val lastCaptureTime = AtomicLong(0L)
     val dm = resources.displayMetrics
     val screenW = dm.widthPixels.coerceAtLeast(360)
     val screenH = dm.heightPixels.coerceAtLeast(640)
@@ -333,26 +334,50 @@ private suspend fun runScreenOcrLoop() {
     try {
         while (serviceScope.isActive && LiveSessionStateBus.isRunning.value) {
             if (LiveSessionStateBus.isPaused.value) {
-                delay(60L)
+                delay(50L)
                 continue
             }
             val cfg = cachedConfig
-            val cropBmp = acquireLatestCroppedBitmap(reader, cfg)
-            if (cropBmp == null) {
-                delay(18L)
+            val image = reader.acquireLatestImage()
+            if (image == null) {
+                delay(10L)
                 continue
             }
-
-            val currLuma = sampleBitmapLuma(cropBmp)
-            val diff = meanLumaDiff(prevLumaRef.get(), currLuma)
-            if (prevLumaRef.get() == null || diff >= 0.006f) {
-                prevLumaRef.set(currLuma)
-                val old = latestFrame.getAndSet(cropBmp)
-                if (old != null && !old.isRecycled) old.recycle()
-            } else {
-                cropBmp.recycle()
+            try {
+                val plane = image.planes.firstOrNull() ?: continue
+                val buffer = plane.buffer
+                val currLuma = sampleLumaFromBuffer(
+                    buffer,
+                    image.width,
+                    image.height,
+                    plane.rowStride,
+                    plane.pixelStride,
+                    cfg.ocrRegion
+                )
+                val diff = meanLumaDiff(prevLumaRef.get(), currLuma)
+                val now = System.currentTimeMillis()
+                if ((prevLumaRef.get() == null || diff >= 0.0035f) &&
+                    now - lastCaptureTime.get() >= 50L
+                ) {
+                    prevLumaRef.set(currLuma)
+                    lastCaptureTime.set(now)
+                    val bmp = cropBitmapFromBuffer(
+                        buffer,
+                        image.width,
+                        image.height,
+                        plane.rowStride,
+                        plane.pixelStride,
+                        cfg.ocrRegion
+                    )
+                    if (bmp != null) {
+                        val old = latestFrame.getAndSet(bmp)
+                        if (old != null && !old.isRecycled) old.recycle()
+                    }
+                }
+            } finally {
+                image.close()
             }
-            delay(28L)
+            delay(10L)
         }
     } catch (e: CancellationException) {
         throw e
@@ -367,16 +392,21 @@ private suspend fun runScreenOcrLoop() {
 private suspend fun ocrWorkerLoop() {
     var currentLangKey = ""
     var recognizer: TextRecognizer? = null
+    var pendingCleaned = ""
+    var pendingSince = 0L
+
     try {
         while (serviceScope.isActive && LiveSessionStateBus.isRunning.value) {
             val bmp = latestFrame.getAndSet(null)
             if (bmp == null) {
-                delay(12L)
+                delay(10L)
                 continue
             }
             if (LiveSessionStateBus.isPaused.value) {
+                pendingCleaned = ""
+                pendingSince = 0L
                 if (!bmp.isRecycled) bmp.recycle()
-                delay(40L)
+                delay(30L)
                 continue
             }
             try {
@@ -395,16 +425,65 @@ private suspend fun ocrWorkerLoop() {
                 val rawText = extractSubtitleText(visionText, cfg.sourceLanguage)
                 val cleaned = NarrowContextEngine.cleanOcrText(rawText)
 
-                if (cleaned.isNotBlank() && shouldCommitNewSubtitle(cleaned)) {
-                    lastCommittedText.set(cleaned)
-                    lastCommitTime.set(System.currentTimeMillis())
-                    val myId = activeRequestId.incrementAndGet()
+                if (cleaned.isBlank()) {
+                    pendingCleaned = ""
+                    pendingSince = 0L
+                    continue
+                }
 
-                    overlayController.updateSubtitles(cleaned, "…")
-                    translationJob?.cancel()
-                    translationJob = serviceScope.launch(Dispatchers.IO) {
-                        translateAndDisplay(cleaned, myId)
+                val now = System.currentTimeMillis()
+                val lastCommitted = lastCommittedText.get()
+
+                if (cleaned == lastCommitted && now - lastCommitTime.get() < 1500L) {
+                    pendingCleaned = ""
+                    pendingSince = 0L
+                    continue
+                }
+
+                if (pendingCleaned.isEmpty() ||
+                    cleaned == pendingCleaned ||
+                    similarity(cleaned, pendingCleaned) >= 0.9f
+                ) {
+                    if (pendingCleaned.isEmpty()) {
+                        pendingCleaned = cleaned
+                        pendingSince = now
+                    } else if (cleaned.length >= pendingCleaned.length) {
+                        pendingCleaned = cleaned
                     }
+
+                    if (now - pendingSince >= 90L) {
+                        val candidate = pendingCleaned
+                        pendingCleaned = ""
+                        pendingSince = 0L
+
+                        if (shouldCommitNewSubtitle(candidate)) {
+                            lastCommittedText.set(candidate)
+                            lastCommitTime.set(now)
+
+                            val cached = geminiClient.peekCache(candidate, cfg)
+                            if (cached != null) {
+                                activeRequestId.incrementAndGet()
+                                translationJob?.cancel()
+                                translationJob = null
+                                val elapsed = (System.currentTimeMillis() - sessionStartEpochMs).coerceAtLeast(0L)
+                                LiveSessionStateBus.publishCue(candidate, cached, elapsed)
+                                overlayController.updateSubtitles(candidate, cached)
+                                if (cfg.enableTtsDubbing && !LiveSessionStateBus.isPaused.value) {
+                                    ttsSpeaker.enqueueSpeech(cached, cfg.targetLanguage)
+                                }
+                            } else {
+                                val myId = activeRequestId.incrementAndGet()
+                                overlayController.updateSubtitles(candidate, "…")
+                                translationJob?.cancel()
+                                translationJob = serviceScope.launch(Dispatchers.IO) {
+                                    translateAndDisplay(candidate, myId)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    pendingCleaned = cleaned
+                    pendingSince = now
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -422,8 +501,9 @@ private suspend fun ocrWorkerLoop() {
 private suspend fun translateAndDisplay(text: String, myId: Long) {
     if (myId != activeRequestId.get()) return
     val cfg = cachedConfig
-    val res = geminiClient.translateGoogleFast(text, cfg)
+    val res = geminiClient.translateFast(text, cfg)
     if (myId != activeRequestId.get()) return
+    if (LiveSessionStateBus.isPaused.value) return
 
     val raw = res.getOrNull()
     val finalOut = if (raw.isNullOrBlank()) {
@@ -450,16 +530,12 @@ private fun shouldCommitNewSubtitle(text: String): Boolean {
     val now = System.currentTimeMillis()
     val delta = now - lastCommitTime.get()
 
-    // Nếu câu mới là bản cắt ngắn / đọc hụt của câu vừa hiện -> bỏ qua
-    if (last.contains(text) && delta < 900L) return false
-
-    // Nếu câu cũ là bản cắt ngắn của câu mới (đang hiện dần) -> nhận ngay bản đầy đủ
-    if (text.contains(last) && delta < 900L) return true
+    if (text.contains(last) && text.length > last.length) return true
+    if (last.contains(text) && text.length < last.length) return false
 
     val sim = similarity(last, text)
-    if (delta < 1400L && sim >= 0.88f) return false
-    if (delta < 400L && sim >= 0.72f) return false
-    if (delta < 120L && sim >= 0.50f) return false
+    if (sim >= 0.85f && delta < 600L) return false
+    if (sim >= 0.65f && delta < 200L) return false
     return true
 }
 
@@ -512,102 +588,88 @@ private fun bigrams(s: String): Set<String> {
     }
 
     private fun prepareBitmapForOcr(src: Bitmap): Bitmap {
-        val targetW = when {
-            src.width < 540 -> (src.width * 1.6f).toInt().coerceAtMost(860)
-            src.width > 860 -> 860
-            else -> src.width
-        }.coerceIn(420, 900)
-
-        val scale = targetW.toFloat() / src.width.toFloat()
-        val targetH = (src.height * scale).toInt().coerceAtLeast(32)
-
-        val scaled = if (targetW == src.width) src else {
-            Bitmap.createScaledBitmap(src, targetW, targetH, true)
-        }
-
-        // Tăng tương phản nhẹ để chữ phụ đề nổi rõ trên nền phim
-        return try {
-            val contrasted = Bitmap.createBitmap(scaled.width, scaled.height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(contrasted)
-            val cm = ColorMatrix().apply {
-                setSaturation(0.15f)
-                postConcat(ColorMatrix(floatArrayOf(
-                    1.35f, 0f, 0f, 0f, -45f,
-                    0f, 1.35f, 0f, 0f, -45f,
-                    0f, 0f, 1.35f, 0f, -45f,
-                    0f, 0f, 0f, 1f, 0f
-                )))
-            }
-            val paint = Paint().apply {
-                colorFilter = ColorMatrixColorFilter(cm)
-            }
-            canvas.drawBitmap(scaled, 0f, 0f, paint)
-            if (scaled !== src) scaled.recycle()
-            contrasted
-        } catch (_: Exception) {
-            scaled
-        }
+        val maxW = 640
+        if (src.width <= maxW) return src
+        val scale = maxW.toFloat() / src.width.toFloat()
+        val targetH = (src.height * scale).toInt().coerceAtLeast(24)
+        return Bitmap.createScaledBitmap(src, maxW, targetH, true)
     }
 
-    private fun acquireLatestCroppedBitmap(reader: ImageReader, cfg: LiveConfig): Bitmap? {
-        val image = reader.acquireLatestImage() ?: return null
-        return try {
-            val plane = image.planes.firstOrNull() ?: return null
-            val buffer = plane.buffer
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
+    private fun sampleLumaFromBuffer(
+        buffer: ByteBuffer,
+        imageWidth: Int,
+        imageHeight: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        region: OcrRegionPct
+    ): ByteArray {
+        val x = (region.leftPct.coerceIn(0f, 0.9f) * imageWidth).toInt()
+        val y = (region.topPct.coerceIn(0f, 0.9f) * imageHeight).toInt()
+        val w = ((region.rightPct - region.leftPct).coerceIn(0.1f, 1f) * imageWidth).toInt()
+            .coerceAtMost(imageWidth - x).coerceAtLeast(32)
+        val h = ((region.bottomPct - region.topPct).coerceIn(0.05f, 1f) * imageHeight).toInt()
+            .coerceAtMost(imageHeight - y).coerceAtLeast(24)
 
-            val r = cfg.ocrRegion
-            val x = (r.leftPct.coerceIn(0f, 0.9f) * image.width).toInt()
-            val y = (r.topPct.coerceIn(0f, 0.9f) * image.height).toInt()
-            val w = ((r.rightPct - r.leftPct).coerceIn(0.1f, 1.0f) * image.width).toInt()
-                .coerceAtMost(image.width - x).coerceAtLeast(32)
-            val h = ((r.bottomPct - r.topPct).coerceIn(0.05f, 1.0f) * image.height).toInt()
-                .coerceAtMost(image.height - y).coerceAtLeast(24)
+        val gridW = 32
+        val gridH = 12
+        val out = ByteArray(gridW * gridH)
+        val cap = buffer.capacity()
+        for (gy in 0 until gridH) {
+            val yy = y + (gy * h / gridH)
+            val rowOffset = yy * rowStride
+            for (gx in 0 until gridW) {
+                val xx = x + (gx * w / gridW)
+                val idx = rowOffset + xx * pixelStride
+                out[gy * gridW + gx] = if (idx + 2 < cap) {
+                    val r = buffer.get(idx).toInt() and 0xFF
+                    val g = buffer.get(idx + 1).toInt() and 0xFF
+                    val b = buffer.get(idx + 2).toInt() and 0xFF
+                    ((r * 30 + g * 59 + b * 11) / 100).toByte()
+                } else 0
+            }
+        }
+        return out
+    }
+
+    private fun cropBitmapFromBuffer(
+        buffer: ByteBuffer,
+        imageWidth: Int,
+        imageHeight: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        region: OcrRegionPct
+    ): Bitmap? {
+        return try {
+            val x = (region.leftPct.coerceIn(0f, 0.9f) * imageWidth).toInt()
+            val y = (region.topPct.coerceIn(0f, 0.9f) * imageHeight).toInt()
+            val w = ((region.rightPct - region.leftPct).coerceIn(0.1f, 1f) * imageWidth).toInt()
+                .coerceAtMost(imageWidth - x).coerceAtLeast(32)
+            val h = ((region.bottomPct - region.topPct).coerceIn(0.05f, 1f) * imageHeight).toInt()
+                .coerceAtMost(imageHeight - y).coerceAtLeast(24)
 
             val fullStrideW = rowStride / pixelStride
             val startOffset = y * rowStride
             if (startOffset + h * rowStride <= buffer.capacity()) {
-                buffer.position(startOffset)
+                val slice = buffer.duplicate()
+                slice.position(0)
+                slice.position(startOffset)
                 val bandBmp = Bitmap.createBitmap(fullStrideW, h, Bitmap.Config.ARGB_8888)
-                bandBmp.copyPixelsFromBuffer(buffer.slice())
+                bandBmp.copyPixelsFromBuffer(slice)
                 val cropped = Bitmap.createBitmap(bandBmp, x, 0, w.coerceAtMost(bandBmp.width - x), h)
                 bandBmp.recycle()
                 cropped
             } else {
-                buffer.rewind()
-                val fullBmp = Bitmap.createBitmap(fullStrideW, image.height, Bitmap.Config.ARGB_8888)
-                fullBmp.copyPixelsFromBuffer(buffer)
+                val fullSlice = buffer.duplicate()
+                fullSlice.position(0)
+                val fullBmp = Bitmap.createBitmap(fullStrideW, imageHeight, Bitmap.Config.ARGB_8888)
+                fullBmp.copyPixelsFromBuffer(fullSlice)
                 val cropped = Bitmap.createBitmap(fullBmp, x, y, w, h)
                 fullBmp.recycle()
                 cropped
             }
         } catch (_: Exception) {
             null
-        } finally {
-            image.close()
         }
-    }
-
-    private fun sampleBitmapLuma(bmp: Bitmap): ByteArray {
-        val stepX = (bmp.width / 40).coerceAtLeast(1)
-        val stepY = (bmp.height / 16).coerceAtLeast(1)
-        val out = ByteArrayOutputStream(640)
-        var y = 0
-        while (y < bmp.height) {
-            var x = 0
-            while (x < bmp.width) {
-                val px = bmp.getPixel(x, y)
-                val r = (px shr 16) and 0xFF
-                val g = (px shr 8) and 0xFF
-                val b = px and 0xFF
-                val luma = ((r * 30 + g * 59 + b * 11) / 100).toByte()
-                out.write(luma.toInt())
-                x += stepX
-            }
-            y += stepY
-        }
-        return out.toByteArray()
     }
 
     private fun meanLumaDiff(prev: ByteArray?, curr: ByteArray): Float {
