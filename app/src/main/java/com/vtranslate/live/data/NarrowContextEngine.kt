@@ -1,12 +1,5 @@
 package com.vtranslate.live.data
 
-/**
- * Bộ làm sạch OCR siêu nhẹ, tất định (không dùng bộ nhớ ngữ cảnh để tránh trả nhầm câu cũ):
- * - Sửa các lỗi nhầm ký tự Hán phổ biến của OCR
- * - Gộp khoảng trắng thừa giữa các chữ Hán
- * - Cắt rác giao diện / dấu câu lạ
- * - Chuẩn hóa bản dịch đầu ra
- */
 object NarrowContextEngine {
 
     private val ocrFixes = listOf(
@@ -41,8 +34,13 @@ object NarrowContextEngine {
         "đang dịch",
         "chưa dịch",
         "không dịch",
+        "đang thử lại",
         "đã lưu vùng",
         "khóa xuyên chạm"
+    )
+
+    private val singleCharWhitelist = setOf(
+        "滚", "好", "走", "杀", "不", "是", "对", "嗯", "啊", "喂", "停", "求", "疼", "冷", "热", "行", "快"
     )
 
     private val cjkBetweenSpaces = Regex("(?<=[\\u4e00-\\u9fff])\\s+(?=[\\u4e00-\\u9fff])")
@@ -64,31 +62,23 @@ object NarrowContextEngine {
     fun cleanOcrText(raw: String): String {
         if (raw.isBlank()) return ""
         var out = raw.trim()
-
-        // Bỏ dòng rác UI nếu có
         if (isUiNoise(out)) return ""
 
-        // Sửa lỗi ký tự Hán hay gặp
         for ((wrong, right) in ocrFixes) {
             out = out.replace(wrong, right)
         }
 
-        // Gộp chữ Hán bị tách rời bởi khoảng trắng
         out = cjkBetweenSpaces.replace(out, "")
         out = multiSpaceRegex.replace(out, " ")
         out = out.trim(*leadingTrailingJunk)
 
         if (out.isBlank()) return ""
-
-        val cjkCount = out.count { it.code in 0x4E00..0x9FFF }
-        val letterCount = out.count { it.isLetter() }
-
-        // Nếu là tiếng Trung/Nhật/Hàn thì phải có ít nhất 2 chữ Hán
-        if (letterCount > 0 && cjkCount in 1..1 && out.length <= 2) {
-            return ""
-        }
         if (!out.any { it.isLetter() }) return ""
 
+        val cjkCount = out.count { it.code in 0x4E00..0x9FFF }
+        if (cjkCount == 1 && out.length == 1 && out !in singleCharWhitelist) {
+            return ""
+        }
         return out
     }
 
