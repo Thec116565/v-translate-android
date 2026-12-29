@@ -1,37 +1,50 @@
 package com.vtranslate.live.data
 
+import android.content.Context
 import android.util.Base64
 import android.util.LruCache
 import com.vtranslate.live.domain.LiveConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
-/**
- * Client dịch thuần Google Translate (miễn phí, không cần API key cho OCR):
- * - Đua song song 3 endpoint lấy kết quả nhanh nhất
- * - Cache theo đúng chuỗi nguồn đầy đủ (không lưu cụm con để tránh trả nhầm câu)
- * - Vẫn giữ nguyên chức năng testConnection / fetchAvailableModels / translateAudioWav
- *   để tab API Pool và chế độ Thu Âm hoạt động bình thường.
- */
-class GeminiPoolClient {
+class GeminiPoolClient(context: Context? = null) {
 
     data class AudioTranslationResult(val sourceText: String, val translatedText: String)
 
     private val cooldownMap = ConcurrentHashMap<String, Long>()
-    private val googleCache = LruCache<String, String>(600)
+    private val googleCache = LruCache<String, String>(1000)
+    private val diskCache: TranslationDiskCache? =
+        context?.let { TranslationDiskCache(it.applicationContext) }
 
     @Synchronized
     fun clearContext() {
@@ -43,7 +56,355 @@ class GeminiPoolClient {
 
     @Synchronized
     fun appendContext(source: String, translated: String) {
-        // Không lưu ngữ cảnh cụm con để tránh gây nhầm bản dịch câu cũ
+        // Không lưu cụm con để tránh trả nhầm bản dịch câu cũ
+    }
+
+    @Synchronized
+    fun peekCache(sourceText: String, cfg: LiveConfig): String? {
+        val text = sourceText.trim()
+        if (text.isEmpty()) return null
+        val hasCjk = text.any { it.code in 0x4E00..0x9FFF }
+        val src = if (hasCjk) "zh-CN" else normalizeSourceLang(cfg.sourceLanguage)
+        val dst = normalizeTargetLang(cfg.targetLanguage)
+        val key = encodeCacheKey(src, dst, text)
+
+        googleCache.get(key)?.let { return it }
+        val disk = diskCache?.get(key)
+        if (!disk.isNullOrBlank()) {
+            googleCache.put(key, disk)
+            return disk
+        }
+        return null
+    }
+
+    suspend fun translateFast(sourceText: String, cfg: LiveConfig): Result<String> =
+        withContext(Dispatchers.IO) {
+            val text = sourceText.trim()
+            if (text.isEmpty()) return@withContext Result.success("")
+
+            val hasCjk = text.any { it.code in 0x4E00..0x9FFF }
+            val src = if (hasCjk) "zh-CN" else normalizeSourceLang(cfg.sourceLanguage)
+            val dst = normalizeTargetLang(cfg.targetLanguage)
+            val key = encodeCacheKey(src, dst, text)
+
+            googleCache.get(key)?.let { return@withContext Result.success(it) }
+            diskCache?.get(key)?.let {
+                googleCache.put(key, it)
+                return@withContext Result.success(it)
+            }
+
+            // Chạy DeepLX và Google song song để không cộng dồn delay khi DeepLX lỗi
+            val result = coroutineScope {
+                val deepLxDeferred = async(Dispatchers.IO) { requestDeepLx(text, src, dst) }
+                val googleDeferred = async(Dispatchers.IO) { raceGoogle(text, src, dst) }
+
+                val deepLx = withTimeoutOrNull(DEEPLX_WAIT_MS) {
+                    try {
+                        deepLxDeferred.await()
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+
+                if (!deepLx.isNullOrBlank() && isValidTranslation(text, deepLx, dst)) {
+                    googleDeferred.cancel()
+                    deepLx
+                } else {
+                    deepLxDeferred.cancel()
+                    try {
+                        googleDeferred.await()
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }
+
+            if (!result.isNullOrBlank() && isValidTranslation(text, result, dst)) {
+                googleCache.put(key, result)
+                diskCache?.put(key, result)
+                Result.success(result)
+            } else {
+                Result.failure(RuntimeException("DeepLX và Google Translate đều không phản hồi kịp."))
+            }
+        }
+
+    private suspend fun requestDeepLx(text: String, src: String, dst: String): String? {
+        val payload = JSONObject().apply {
+            put("text", text)
+            put("source_lang", toDeepLSource(src, text))
+            put("target_lang", toDeepLTarget(dst))
+        }.toString()
+
+        val request = Request.Builder()
+            .url(DEEPLX_ENDPOINT)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 10; Mobile)")
+            .header("Accept", "application/json")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        val call = deepLxClient.newCall(request)
+        return try {
+            val resp = call.await()
+            resp.use { r ->
+                if (!r.isSuccessful) {
+                    null
+                } else {
+                    val body = r.body?.string().orEmpty().trim()
+                    if (body.startsWith("{")) {
+                        val obj = JSONObject(body)
+                        val code = obj.optInt("code", 200)
+                        if (code !in 200..299) {
+                            null
+                        } else {
+                            obj.optString("data").ifBlank {
+                                obj.optString("translatedText").ifBlank {
+                                    obj.optString("result")
+                                }
+                            }.ifBlank { null }
+                        }
+                    } else {
+                        body.ifBlank { null }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            call.cancel()
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun toDeepLSource(src: String, text: String): String {
+        if (src.equals("zh-CN", true) || src.equals("zh", true)) return "ZH"
+        if (src.equals("zh-TW", true)) return "ZH-HANT"
+        if (src.equals("ja", true)) return "JA"
+        if (src.equals("ko", true)) return "KO"
+        if (src.equals("en", true)) return "EN"
+        if (src.equals("auto", true)) {
+            return when {
+                text.any { it.code in 0x3040..0x30FF } -> "JA"
+                text.any { it.code in 0xAC00..0xD7AF } -> "KO"
+                text.any { it.code in 0x4E00..0x9FFF } -> "ZH"
+                else -> "AUTO"
+            }
+        }
+        return "AUTO"
+    }
+
+    private fun toDeepLTarget(dst: String): String {
+        return when (dst.lowercase()) {
+            "vi", "vi-vn" -> "VI"
+            "zh", "zh-cn" -> "ZH"
+            "zh-tw" -> "ZH-HANT"
+            "ja" -> "JA"
+            "ko" -> "KO"
+            "en", "en-us" -> "EN-US"
+            "en-gb" -> "EN-GB"
+            else -> "VI"
+        }
+    }
+
+    private suspend fun raceGoogle(text: String, src: String, dst: String): String? =
+        coroutineScope {
+            val ch = Channel<String>(Channel.CONFLATED)
+            val calls = mutableListOf<Call>()
+            val jobs = mutableListOf<Job>()
+            val completed = AtomicInteger(0)
+            val total = 3
+
+            for (variant in intArrayOf(1, 2, 3)) {
+                val call = httpClient.newCall(buildGoogleRequest(buildGoogleUrl(text, src, dst, variant)))
+                calls.add(call)
+                val job = launch(Dispatchers.IO) {
+                    try {
+                        val response = call.await()
+                        response.use { resp ->
+                            if (resp.isSuccessful) {
+                                val body = resp.body?.string().orEmpty()
+                                val parsed = parseResponse(body, variant)
+                                if (!parsed.isNullOrBlank() && isValidTranslation(text, parsed, dst)) {
+                                    ch.trySend(parsed)
+                                }
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    } finally {
+                        if (completed.incrementAndGet() == total) {
+                            ch.close()
+                        }
+                    }
+                }
+                jobs.add(job)
+            }
+
+            val first = withTimeoutOrNull(GOOGLE_RACE_TIMEOUT_MS) {
+                try {
+                    ch.receive()
+                } catch (_: Exception) {
+                    null
+                }
+            }
+
+            for (c in calls) c.cancel()
+            for (j in jobs) j.cancel()
+            try {
+                ch.close()
+            } catch (_: Exception) {
+            }
+            first
+        }
+
+    private suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
+        val call = this
+        cont.invokeOnCancellation { call.cancel() }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWith(Result.failure<Response>(e))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) cont.resumeWith(Result.success(response))
+                else response.close()
+            }
+        })
+    }
+
+    fun translateSubtitleText(sourceText: String, cfg: LiveConfig): Result<String> {
+        val text = sourceText.trim()
+        if (text.isEmpty()) return Result.success("")
+
+        val hasCjk = text.any { it.code in 0x4E00..0x9FFF }
+        val src = if (hasCjk) "zh-CN" else normalizeSourceLang(cfg.sourceLanguage)
+        val dst = normalizeTargetLang(cfg.targetLanguage)
+        val key = encodeCacheKey(src, dst, text)
+
+        googleCache.get(key)?.let { return Result.success(it) }
+        diskCache?.get(key)?.let {
+            googleCache.put(key, it)
+            return Result.success(it)
+        }
+
+        val deepLx = runBlocking { requestDeepLx(text, src, dst) }
+        if (!deepLx.isNullOrBlank() && isValidTranslation(text, deepLx, dst)) {
+            googleCache.put(key, deepLx)
+            diskCache?.put(key, deepLx)
+            return Result.success(deepLx)
+        }
+
+        for (variant in intArrayOf(1, 2, 3)) {
+            val c = requestGoogleTranslateSync(text, src, dst, variant)
+            if (!c.isNullOrBlank() && isValidTranslation(text, c, dst)) {
+                googleCache.put(key, c)
+                diskCache?.put(key, c)
+                return Result.success(c)
+            }
+        }
+        return Result.failure(RuntimeException("DeepLX và Google Translate không phản hồi."))
+    }
+
+    private fun encodeCacheKey(src: String, dst: String, text: String): String {
+        val raw = "$src|$dst|$text"
+        return Base64.encodeToString(
+            raw.toByteArray(Charsets.UTF_8),
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+        )
+    }
+
+    private fun buildGoogleUrl(text: String, src: String, dst: String, variant: Int): String {
+        val encoded = URLEncoder.encode(text, "UTF-8").replace("+", "%20")
+        return when (variant) {
+            1 -> "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$src&tl=$dst&dt=t&q=$encoded"
+            2 -> "https://translate.google.com/translate_a/single?client=gtx&sl=$src&tl=$dst&dt=t&q=$encoded"
+            else -> "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=$src&tl=$dst&q=$encoded"
+        }
+    }
+
+    private fun buildGoogleRequest(url: String): Request {
+        return Request.Builder()
+            .url(url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+            )
+            .header("Accept", "application/json,text/plain,*/*")
+            .header("Referer", "https://translate.google.com/")
+            .get()
+            .build()
+    }
+
+    private fun parseResponse(body: String, variant: Int): String? {
+        return if (variant == 3) parseGoogleDict(body) else parseGoogleSingle(body)
+    }
+
+    private fun requestGoogleTranslateSync(
+        text: String,
+        src: String,
+        dst: String,
+        variant: Int
+    ): String? {
+        val url = buildGoogleUrl(text, src, dst, variant)
+        return try {
+            httpClient.newCall(buildGoogleRequest(url)).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string().orEmpty()
+                val parsed = parseResponse(body, variant)
+                if (!parsed.isNullOrBlank() && isValidTranslation(text, parsed, dst)) parsed else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+        fun translateAudioWav(wavBytes: ByteArray, cfg: LiveConfig): Result<AudioTranslationResult> {
+        val candidates = buildCandidatePairs(cfg)
+        if (candidates.isEmpty()) {
+            return Result.failure(IllegalStateException("Chưa nhập Google AI Studio API Key."))
+        }
+
+        val b64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+        val prompt =
+            "Nghe đoạn âm thanh ngắn này (ngôn ngữ gốc: ${cfg.sourceLanguage}) và dịch trực tiếp sang ${cfg.targetLanguage}.\n" +
+            "Trả về ĐÚNG JSON 1 dòng: {\"source\": \"câu gốc\", \"translation\": \"bản dịch ngắn gọn tự nhiên\"}\n" +
+            "Nếu chỉ có nhạc nền/tiếng ồn không có tiếng người nói, trả về: {\"source\": \"\", \"translation\": \"\"}"
+
+        val parts = JSONArray()
+            .put(JSONObject().apply {
+                put("inlineData", JSONObject().apply {
+                    put("mimeType", "audio/wav")
+                    put("data", b64Audio)
+                })
+            })
+            .put(JSONObject().put("text", prompt))
+
+        val payload = JSONObject().apply {
+            put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+            put("generationConfig", JSONObject().put("temperature", 0.15))
+        }
+
+        var lastError: Throwable? = null
+        for ((apiKey, model) in candidates) {
+            try {
+                val raw = executeGenerateContent(apiKey, model, payload)
+                val parsed = parseAudioJson(raw)
+                return Result.success(parsed)
+            } catch (e: HttpStatusException) {
+                lastError = e
+                if (e.code == 429 || e.message?.contains("RESOURCE_EXHAUSTED", ignoreCase = true) == true) {
+                    cooldownMap["$apiKey|$model"] = System.currentTimeMillis() + 60_000L
+                    continue
+                }
+                if (e.code == 404) {
+                    cooldownMap["$apiKey|$model"] = System.currentTimeMillis() + 86_400_000L
+                    continue
+                }
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        return Result.failure(lastError ?: RuntimeException("Lỗi dịch âm thanh."))
     }
 
     private fun buildCandidatePairs(cfg: LiveConfig): List<Pair<String, String>> {
@@ -115,128 +476,6 @@ class GeminiPoolClient {
         }
     }
 
-    /**
-     * Dịch nhanh bằng cách đua 3 endpoint Google Translate song song.
-     */
-    suspend fun translateGoogleFast(sourceText: String, cfg: LiveConfig): Result<String> {
-        val text = sourceText.trim()
-        if (text.isEmpty()) return Result.success("")
-
-        val hasCjk = text.any { it.code in 0x4E00..0x9FFF }
-        val src = if (hasCjk) "zh-CN" else normalizeSourceLang(cfg.sourceLanguage)
-        val dst = normalizeTargetLang(cfg.targetLanguage)
-        val cacheKey = "g|$src|$dst|$text"
-
-        googleCache.get(cacheKey)?.let { cached ->
-            return Result.success(cached)
-        }
-
-        val raced = raceGoogle(text, src, dst)
-        if (!raced.isNullOrBlank()) {
-            googleCache.put(cacheKey, raced)
-            return Result.success(raced)
-        }
-
-        // Thử lại lần cuối với timeout dài hơn 1 chút nếu mạng chập chờn
-        for (variant in intArrayOf(1, 2, 3)) {
-            val slow = requestGoogleTranslate(text, src, dst, variant, connectMs = 1200, readMs = 1800)
-            if (!slow.isNullOrBlank() && isValidTranslation(text, slow, dst)) {
-                googleCache.put(cacheKey, slow)
-                return Result.success(slow)
-            }
-        }
-
-        return Result.failure(RuntimeException("Google Translate không phản hồi."))
-    }
-
-    private suspend fun raceGoogle(text: String, src: String, dst: String): String? = coroutineScope {
-        val ch = Channel<String>(Channel.CONFLATED)
-        val jobs = mutableListOf<Job>()
-        val variants = intArrayOf(1, 2, 3)
-        for (variant in variants) {
-            val job = launch(Dispatchers.IO) {
-                val c = requestGoogleTranslate(text, src, dst, variant, connectMs = 700, readMs = 950)
-                if (!c.isNullOrBlank() && isValidTranslation(text, c, dst)) {
-                    ch.trySend(c)
-                }
-            }
-            jobs.add(job)
-        }
-        val first = withTimeoutOrNull(850L) { ch.receive() }
-        for (j in jobs) j.cancel()
-        ch.close()
-        first
-    }
-
-    fun translateSubtitleText(sourceText: String, cfg: LiveConfig): Result<String> {
-        val text = sourceText.trim()
-        if (text.isEmpty()) return Result.success("")
-
-        val hasCjk = text.any { it.code in 0x4E00..0x9FFF }
-        val src = if (hasCjk) "zh-CN" else normalizeSourceLang(cfg.sourceLanguage)
-        val dst = normalizeTargetLang(cfg.targetLanguage)
-        val cacheKey = "g|$src|$dst|$text"
-
-        googleCache.get(cacheKey)?.let { return Result.success(it) }
-
-        for (variant in intArrayOf(1, 2, 3)) {
-            val c = requestGoogleTranslate(text, src, dst, variant, connectMs = 900, readMs = 1300)
-            if (!c.isNullOrBlank() && isValidTranslation(text, c, dst)) {
-                googleCache.put(cacheKey, c)
-                return Result.success(c)
-            }
-        }
-        return Result.failure(RuntimeException("Google Translate không phản hồi."))
-    }
-        fun translateAudioWav(wavBytes: ByteArray, cfg: LiveConfig): Result<AudioTranslationResult> {
-        val candidates = buildCandidatePairs(cfg)
-        if (candidates.isEmpty()) {
-            return Result.failure(IllegalStateException("Chưa nhập Google AI Studio API Key."))
-        }
-
-        val b64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
-        val prompt =
-            "Nghe đoạn âm thanh ngắn này (ngôn ngữ gốc: ${cfg.sourceLanguage}) và dịch trực tiếp sang ${cfg.targetLanguage}.\n" +
-            "Trả về ĐÚNG JSON 1 dòng: {\"source\": \"câu gốc\", \"translation\": \"bản dịch ngắn gọn tự nhiên\"}\n" +
-            "Nếu chỉ có nhạc nền/tiếng ồn không có tiếng người nói, trả về: {\"source\": \"\", \"translation\": \"\"}"
-
-        val parts = JSONArray()
-            .put(JSONObject().apply {
-                put("inlineData", JSONObject().apply {
-                    put("mimeType", "audio/wav")
-                    put("data", b64Audio)
-                })
-            })
-            .put(JSONObject().put("text", prompt))
-
-        val payload = JSONObject().apply {
-            put("contents", JSONArray().put(JSONObject().put("parts", parts)))
-            put("generationConfig", JSONObject().put("temperature", 0.15))
-        }
-
-        var lastError: Throwable? = null
-        for ((apiKey, model) in candidates) {
-            try {
-                val raw = executeGenerateContent(apiKey, model, payload)
-                val parsed = parseAudioJson(raw)
-                return Result.success(parsed)
-            } catch (e: HttpStatusException) {
-                lastError = e
-                if (e.code == 429 || e.message?.contains("RESOURCE_EXHAUSTED", ignoreCase = true) == true) {
-                    cooldownMap["$apiKey|$model"] = System.currentTimeMillis() + 60_000L
-                    continue
-                }
-                if (e.code == 404) {
-                    cooldownMap["$apiKey|$model"] = System.currentTimeMillis() + 86_400_000L
-                    continue
-                }
-            } catch (e: Exception) {
-                lastError = e
-            }
-        }
-        return Result.failure(lastError ?: RuntimeException("Lỗi dịch âm thanh."))
-    }
-
     private fun normalizeSourceLang(lang: String): String {
         val l = lang.trim().lowercase()
         return when {
@@ -274,47 +513,6 @@ class GeminiPoolClient {
             if (cjk > 0 && cjk.toFloat() / t.length > 0.4f) return false
         }
         return true
-    }
-
-    private fun requestGoogleTranslate(
-        text: String,
-        src: String,
-        dst: String,
-        variant: Int,
-        connectMs: Int = 700,
-        readMs: Int = 950
-    ): String? {
-        val encoded = URLEncoder.encode(text, "UTF-8").replace("+", "%20")
-        val urlStr = when (variant) {
-            1 -> "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$src&tl=$dst&dt=t&q=$encoded"
-            2 -> "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=$src&tl=$dst&q=$encoded"
-            else -> "https://translate.google.com/translate_a/single?client=gtx&sl=$src&tl=$dst&dt=t&q=$encoded"
-        }
-
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = connectMs
-                readTimeout = readMs
-                setRequestProperty(
-                    "User-Agent",
-                    "Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36 " +
-                        "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-                )
-                setRequestProperty("Accept", "application/json,text/plain,*/*")
-                setRequestProperty("Referer", "https://translate.google.com/")
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) return null
-            val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-
-            if (variant == 2) parseGoogleDict(body) else parseGoogleSingle(body)
-        } catch (_: Exception) {
-            null
-        } finally {
-            conn?.disconnect()
-        }
     }
 
     private fun parseGoogleSingle(body: String): String? {
@@ -400,7 +598,33 @@ class GeminiPoolClient {
     }
 
     companion object {
+        private const val DEEPLX_ENDPOINT = "https://dplx.xi-xu.me/deepl"
+        private const val DEEPLX_WAIT_MS = 400L
+        private const val GOOGLE_RACE_TIMEOUT_MS = 700L
+
         class HttpStatusException(val code: Int, message: String) : Exception(message)
+
+        private val httpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(1500, TimeUnit.MILLISECONDS)
+                .readTimeout(2000, TimeUnit.MILLISECONDS)
+                .callTimeout(2500, TimeUnit.MILLISECONDS)
+                .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+                .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+                .retryOnConnectionFailure(true)
+                .build()
+        }
+
+        private val deepLxClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(1100, TimeUnit.MILLISECONDS)
+                .readTimeout(1600, TimeUnit.MILLISECONDS)
+                .callTimeout(1900, TimeUnit.MILLISECONDS)
+                .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
+                .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+                .retryOnConnectionFailure(true)
+                .build()
+        }
 
         fun extractCandidateText(rawJsonResponse: String): String {
             val root = JSONObject(rawJsonResponse)
@@ -436,5 +660,36 @@ class GeminiPoolClient {
                 AudioTranslationResult("", "")
             }
         }
+    }
+}
+
+private class TranslationDiskCache(context: Context) {
+    private val prefs = context.getSharedPreferences("vt_translation_cache", Context.MODE_PRIVATE)
+    private val mem = ConcurrentHashMap<String, String>()
+
+    init {
+        try {
+            for ((k, v) in prefs.all) {
+                if (k is String && v is String) mem[k] = v
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun get(key: String): String? = mem[key]
+
+    fun put(key: String, value: String) {
+        if (key.isEmpty() || value.isEmpty()) return
+        mem[key] = value
+        if (mem.size > 1500) {
+            val editor = prefs.edit()
+            val keysToRemove = mem.keys.take(200)
+            for (k in keysToRemove) {
+                mem.remove(k)
+                editor.remove(k)
+            }
+            editor.apply()
+        }
+        prefs.edit().putString(key, value).apply()
     }
 }
