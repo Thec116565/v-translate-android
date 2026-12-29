@@ -80,6 +80,7 @@ class LiveTranslateForegroundService : Service() {
     private val activeRequestId = AtomicLong(0L)
     private val lastCommittedText = AtomicReference("")
     private val lastCommitTime = AtomicLong(0L)
+    private val lastCommitFailed = AtomicBoolean(false)
     private val latestFrame = AtomicReference<Bitmap?>(null)
     private var sessionStartEpochMs: Long = 0L
 
@@ -232,6 +233,7 @@ class LiveTranslateForegroundService : Service() {
     activeRequestId.set(0L)
     lastCommittedText.set("")
     lastCommitTime.set(0L)
+    lastCommitFailed.set(false)
     sessionStartEpochMs = System.currentTimeMillis()
 
     ttsSpeaker.baseSpeed = cfg.ttsBaseSpeed
@@ -329,6 +331,7 @@ private suspend fun runScreenOcrLoop() {
 
     lastCommittedText.set("")
     lastCommitTime.set(0L)
+    lastCommitFailed.set(false)
     ocrWorkerJob = serviceScope.launch(Dispatchers.Default) { ocrWorkerLoop() }
 
     try {
@@ -434,7 +437,7 @@ private suspend fun ocrWorkerLoop() {
                 val now = System.currentTimeMillis()
                 val lastCommitted = lastCommittedText.get()
 
-                if (cleaned == lastCommitted && now - lastCommitTime.get() < 1500L) {
+                if (cleaned == lastCommitted && !lastCommitFailed.get() && now - lastCommitTime.get() < 1500L) {
                     pendingCleaned = ""
                     pendingSince = 0L
                     continue
@@ -459,6 +462,7 @@ private suspend fun ocrWorkerLoop() {
                         if (shouldCommitNewSubtitle(candidate)) {
                             lastCommittedText.set(candidate)
                             lastCommitTime.set(now)
+                            lastCommitFailed.set(false)
 
                             val cached = geminiClient.peekCache(candidate, cfg)
                             if (cached != null) {
@@ -501,18 +505,31 @@ private suspend fun ocrWorkerLoop() {
 private suspend fun translateAndDisplay(text: String, myId: Long) {
     if (myId != activeRequestId.get()) return
     val cfg = cachedConfig
-    val res = geminiClient.translateFast(text, cfg)
-    if (myId != activeRequestId.get()) return
-    if (LiveSessionStateBus.isPaused.value) return
+    var raw = geminiClient.translateFast(text, cfg).getOrNull()
+    if (myId != activeRequestId.get() || LiveSessionStateBus.isPaused.value) return
 
-    val raw = res.getOrNull()
-    val finalOut = if (raw.isNullOrBlank()) {
-        "[Chưa dịch được]"
-    } else {
-        NarrowContextEngine.sanitizeTranslation(raw)
+    if (raw.isNullOrBlank()) {
+        delay(300L)
+        if (myId != activeRequestId.get() || LiveSessionStateBus.isPaused.value) return
+        raw = geminiClient.translateFast(text, cfg).getOrNull()
+    }
+    if (myId != activeRequestId.get() || LiveSessionStateBus.isPaused.value) return
+
+    if (raw.isNullOrBlank()) {
+        val sync = geminiClient.translateSubtitleText(text, cfg).getOrNull()
+        if (myId != activeRequestId.get() || LiveSessionStateBus.isPaused.value) return
+        raw = sync
     }
     if (myId != activeRequestId.get()) return
 
+    if (raw.isNullOrBlank()) {
+        lastCommitFailed.set(true)
+        overlayController.updateSubtitles(text, "[Đang thử lại...]")
+        return
+    }
+
+    lastCommitFailed.set(false)
+    val finalOut = NarrowContextEngine.sanitizeTranslation(raw)
     val elapsed = (System.currentTimeMillis() - sessionStartEpochMs).coerceAtLeast(0L)
     LiveSessionStateBus.publishCue(text, finalOut, elapsed)
     overlayController.updateSubtitles(text, finalOut)
@@ -524,12 +541,13 @@ private suspend fun translateAndDisplay(text: String, myId: Long) {
 
 private fun shouldCommitNewSubtitle(text: String): Boolean {
     val last = lastCommittedText.get()
-    if (text == last) return false
+    val now = System.currentTimeMillis()
+    if (text == last) {
+        return lastCommitFailed.get() && (now - lastCommitTime.get() >= 1800L)
+    }
     if (last.isEmpty()) return true
 
-    val now = System.currentTimeMillis()
     val delta = now - lastCommitTime.get()
-
     if (text.contains(last) && text.length > last.length) return true
     if (last.contains(text) && text.length < last.length) return false
 
@@ -538,31 +556,31 @@ private fun shouldCommitNewSubtitle(text: String): Boolean {
     if (sim >= 0.65f && delta < 200L) return false
     return true
 }
+    private fun similarity(a: String, b: String): Float {
+        if (a == b) return 1f
+        if (a.isEmpty() || b.isEmpty()) return 0f
 
-private fun similarity(a: String, b: String): Float {
-    if (a == b) return 1f
-    if (a.isEmpty() || b.isEmpty()) return 0f
+        val ba = bigrams(a)
+        val bb = bigrams(b)
+        var inter = 0
+        for (x in ba) if (bb.contains(x)) inter++
+        val union = ba.size + bb.size - inter
+        val jaccard = if (union == 0) 0f else inter.toFloat() / union.toFloat()
 
-    val ba = bigrams(a)
-    val bb = bigrams(b)
-    var inter = 0
-    for (x in ba) if (bb.contains(x)) inter++
-    val union = ba.size + bb.size - inter
-    val jaccard = if (union == 0) 0f else inter.toFloat() / union.toFloat()
-
-    val maxLen = maxOf(a.length, b.length).toFloat()
-    val lenSim = 1f - kotlin.math.abs(a.length - b.length).toFloat() / maxLen
-    return jaccard * 0.6f + lenSim * 0.4f
-}
-
-private fun bigrams(s: String): Set<String> {
-    if (s.length < 2) return setOf(s)
-    val out = HashSet<String>(s.length)
-    for (i in 0 until s.length - 1) {
-        out.add(s.substring(i, i + 2))
+        val maxLen = maxOf(a.length, b.length).toFloat()
+        val lenSim = 1f - kotlin.math.abs(a.length - b.length).toFloat() / maxLen
+        return jaccard * 0.6f + lenSim * 0.4f
     }
-    return out
-}
+
+    private fun bigrams(s: String): Set<String> {
+        if (s.length < 2) return setOf(s)
+        val out = HashSet<String>(s.length)
+        for (i in 0 until s.length - 1) {
+            out.add(s.substring(i, i + 2))
+        }
+        return out
+    }
+
     private fun extractSubtitleText(visionText: Text, sourceLang: String): String {
         val isCjkSource = !sourceLang.contains("Anh", true) &&
             !sourceLang.contains("Pháp", true) &&
@@ -573,12 +591,12 @@ private fun bigrams(s: String): Set<String> {
         for (block in visionText.textBlocks) {
             for (line in block.lines) {
                 val t = line.text.trim()
-                if (t.length < 2) continue
+                if (t.length < 1) continue
                 if (NarrowContextEngine.isUiNoise(t)) continue
                 if (isCjkSource) {
                     val cjk = t.count { it.code in 0x4E00..0x9FFF }
                     if (cjk == 0) continue
-                    if (cjk.toFloat() / t.length < 0.30f) continue
+                    if (t.length > 2 && cjk.toFloat() / t.length < 0.30f) continue
                 }
                 val top = line.boundingBox?.top ?: 0
                 parts.add(top to t)
@@ -588,7 +606,7 @@ private fun bigrams(s: String): Set<String> {
     }
 
     private fun prepareBitmapForOcr(src: Bitmap): Bitmap {
-        val maxW = 640
+        val maxW = 960
         if (src.width <= maxW) return src
         val scale = maxW.toFloat() / src.width.toFloat()
         val targetH = (src.height * scale).toInt().coerceAtLeast(24)
@@ -651,7 +669,6 @@ private fun bigrams(s: String): Set<String> {
             val startOffset = y * rowStride
             if (startOffset + h * rowStride <= buffer.capacity()) {
                 val slice = buffer.duplicate()
-                slice.position(0)
                 slice.position(startOffset)
                 val bandBmp = Bitmap.createBitmap(fullStrideW, h, Bitmap.Config.ARGB_8888)
                 bandBmp.copyPixelsFromBuffer(slice)
