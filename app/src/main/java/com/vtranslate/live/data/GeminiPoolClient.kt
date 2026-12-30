@@ -7,7 +7,6 @@ import com.vtranslate.live.domain.LiveConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -61,6 +60,21 @@ class GeminiPoolClient(context: Context? = null) {
     fun appendContext(source: String, translated: String) {
     }
 
+    fun warmUp() {
+        try {
+            val req = buildGoogleRequest(
+                "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=zh-CN&tl=vi&q=ok"
+            )
+            httpClient.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {}
+                override fun onResponse(call: Call, response: Response) {
+                    response.close()
+                }
+            })
+        } catch (_: Exception) {
+        }
+    }
+
     @Synchronized
     fun peekCache(sourceText: String, cfg: LiveConfig): String? {
         val text = sourceText.trim()
@@ -111,53 +125,106 @@ class GeminiPoolClient(context: Context? = null) {
                 return@withContext Result.success(it)
             }
 
+            // Đua thực sự: Google 2-3 endpoint + DeepLX (nếu không cooldown).
+            // Cái nào về chuẩn trước thì lấy luôn, không chờ cái chậm hơn.
             val useDeepLx = !isDeepLxCoolingDown()
-            var picked: String? = coroutineScope {
-                val deepLxDeferred = if (useDeepLx) {
-                    async(Dispatchers.IO) { requestDeepLx(text, src, dst) }
-                } else null
-                val googleDeferred = async(Dispatchers.IO) { raceGoogle(text, src, dst) }
+            val picked = coroutineScope {
+                val ch = Channel<String>(Channel.CONFLATED)
+                val calls = mutableListOf<Call>()
+                val jobs = mutableListOf<Job>()
+                var total = 0
+                val completed = AtomicInteger(0)
 
-                var chosen: String? = null
-                if (deepLxDeferred != null) {
-                    val deepLx = withTimeoutOrNull(DEEPLX_WAIT_MS) {
-                        try { deepLxDeferred.await() } catch (_: Exception) { null }
-                    }
-                    if (!deepLx.isNullOrBlank() && isValidTranslation(text, deepLx, dst)) {
-                        chosen = deepLx
-                        markDeepLxSuccess()
-                        googleDeferred.cancel()
-                    } else {
-                        if (deepLx == null) markDeepLxFailure()
-                        val g = try { googleDeferred.await() } catch (_: Exception) { null }
-                        if (!g.isNullOrBlank() && isValidTranslation(text, g, dst)) {
-                            chosen = g
+                fun addGoogle(variant: Int) {
+                    val call = httpClient.newCall(
+                        buildGoogleRequest(buildGoogleUrl(text, src, dst, variant))
+                    )
+                    calls.add(call)
+                    total++
+                    val job = launch(Dispatchers.IO) {
+                        try {
+                            val resp = call.await()
+                            resp.use { r ->
+                                if (r.isSuccessful) {
+                                    val body = r.body?.string().orEmpty()
+                                    val parsed = parseResponse(body, variant)
+                                    if (!parsed.isNullOrBlank() && isValidTranslation(text, parsed, dst)) {
+                                        ch.trySend(parsed)
+                                    }
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                        } finally {
+                            if (completed.incrementAndGet() == total) {
+                                try { ch.close() } catch (_: Exception) {}
+                            }
                         }
-                        deepLxDeferred.cancel()
                     }
-                } else {
-                    val g = try { googleDeferred.await() } catch (_: Exception) { null }
-                    if (!g.isNullOrBlank() && isValidTranslation(text, g, dst)) {
-                        chosen = g
-                    }
+                    jobs.add(job)
                 }
-                chosen
+
+                fun addDeepLx() {
+                    val req = buildDeepLxRequest(text, src, dst)
+                    val call = deepLxClient.newCall(req)
+                    calls.add(call)
+                    total++
+                    val job = launch(Dispatchers.IO) {
+                        try {
+                            val resp = call.await()
+                            resp.use { r ->
+                                if (r.isSuccessful) {
+                                    val body = r.body?.string().orEmpty().trim()
+                                    val parsed = parseDeepLxBody(body)
+                                    if (!parsed.isNullOrBlank() && isValidTranslation(text, parsed, dst)) {
+                                        markDeepLxSuccess()
+                                        ch.trySend(parsed)
+                                    }
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                        } finally {
+                            if (completed.incrementAndGet() == total) {
+                                try { ch.close() } catch (_: Exception) {}
+                            }
+                        }
+                    }
+                    jobs.add(job)
+                }
+
+                // Ưu tiên endpoint nhẹ và nhanh nhất của Google
+                addGoogle(3) // clients5
+                addGoogle(1) // translate.googleapis
+                if (useDeepLx) {
+                    addDeepLx()
+                }
+
+                val first = withTimeoutOrNull(RACE_TIMEOUT_MS) {
+                    try { ch.receive() } catch (_: Exception) { null }
+                }
+
+                for (c in calls) c.cancel()
+                for (j in jobs) j.cancel()
+                try { ch.close() } catch (_: Exception) {}
+
+                if (first.isNullOrBlank() && useDeepLx) {
+                    markDeepLxFailure()
+                }
+                first
             }
 
-            if (picked.isNullOrBlank()) {
-                val sync1 = requestGoogleTranslateSync(text, src, dst, 3, timeoutMs = 2500)
-                if (!sync1.isNullOrBlank() && isValidTranslation(text, sync1, dst)) {
-                    picked = sync1
-                } else {
-                    val sync2 = requestGoogleTranslateSync(text, src, dst, 1, timeoutMs = 2500)
-                    if (!sync2.isNullOrBlank() && isValidTranslation(text, sync2, dst)) {
-                        picked = sync2
-                    }
-                }
+            val finalRes = if (!picked.isNullOrBlank()) {
+                picked
+            } else {
+                // Fallback duy nhất 1 lần với timeout ngắn để không treo UI
+                requestGoogleTranslateSync(text, src, dst, 3, timeoutMs = 1200)
+                    ?: requestGoogleTranslateSync(text, src, dst, 1, timeoutMs = 1200)
             }
 
-            val finalRes = picked
-            if (!finalRes.isNullOrBlank()) {
+            if (!finalRes.isNullOrBlank() && isValidTranslation(text, finalRes, dst)) {
                 googleCache.put(key, finalRes)
                 diskCache?.put(key, finalRes)
                 Result.success(finalRes)
@@ -165,49 +232,41 @@ class GeminiPoolClient(context: Context? = null) {
                 Result.failure(RuntimeException("Không phản hồi."))
             }
         }
+        private fun buildDeepLxRequest(text: String, src: String, dst: String): Request {
+    val payload = JSONObject().apply {
+        put("text", text)
+        put("source_lang", toDeepLSource(src, text))
+        put("target_lang", toDeepLTarget(dst))
+    }.toString()
+    return Request.Builder()
+        .url(DEEPLX_ENDPOINT)
+        .header("User-Agent", "Mozilla/5.0 (Linux; Android 10; Mobile)")
+        .header("Accept", "application/json")
+        .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        .build()
+}
 
-    private suspend fun requestDeepLx(text: String, src: String, dst: String): String? {
-        val payload = JSONObject().apply {
-            put("text", text)
-            put("source_lang", toDeepLSource(src, text))
-            put("target_lang", toDeepLTarget(dst))
-        }.toString()
-
-        val request = Request.Builder()
-            .url(DEEPLX_ENDPOINT)
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 10; Mobile)")
-            .header("Accept", "application/json")
-            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-
-        val call = deepLxClient.newCall(request)
-        return try {
-            val resp = call.await()
-            resp.use { r ->
-                if (!r.isSuccessful) return@use null
-                val body = r.body?.string().orEmpty().trim()
-                if (!body.startsWith("{") && !body.startsWith("[")) return@use null
-                if (body.startsWith("{")) {
-                    val obj = JSONObject(body)
-                    val code = obj.optInt("code", 200)
-                    if (code !in 200..299) return@use null
-                    obj.optString("data").ifBlank {
-                        obj.optString("translatedText").ifBlank {
-                            obj.optString("result")
-                        }
-                    }.ifBlank { null }
-                } else {
-                    body.ifBlank { null }
+private fun parseDeepLxBody(body: String): String? {
+    if (body.isBlank()) return null
+    return try {
+        if (body.startsWith("{")) {
+            val obj = JSONObject(body)
+            val code = obj.optInt("code", 200)
+            if (code !in 200..299) return null
+            obj.optString("data").ifBlank {
+                obj.optString("translatedText").ifBlank {
+                    obj.optString("result")
                 }
-            }
-        } catch (e: CancellationException) {
-            call.cancel()
-            throw e
-        } catch (_: Exception) {
-            null
+            }.ifBlank { null }
+        } else {
+            body.trim().ifBlank { null }
         }
+    } catch (_: Exception) {
+        null
     }
-    private fun toDeepLSource(src: String, text: String): String {
+}
+
+private fun toDeepLSource(src: String, text: String): String {
     if (src.equals("zh-CN", true) || src.equals("zh", true)) return "ZH"
     if (src.equals("zh-TW", true)) return "ZH-HANT"
     if (src.equals("ja", true)) return "JA"
@@ -236,52 +295,6 @@ private fun toDeepLTarget(dst: String): String {
         else -> "VI"
     }
 }
-
-private suspend fun raceGoogle(text: String, src: String, dst: String): String? =
-    coroutineScope {
-        val ch = Channel<String>(Channel.CONFLATED)
-        val calls = mutableListOf<Call>()
-        val jobs = mutableListOf<Job>()
-        val variants = intArrayOf(3, 1)
-        val completed = AtomicInteger(0)
-        val total = variants.size
-
-        for (variant in variants) {
-            val call = httpClient.newCall(buildGoogleRequest(buildGoogleUrl(text, src, dst, variant)))
-            calls.add(call)
-            val job = launch(Dispatchers.IO) {
-                try {
-                    val response = call.await()
-                    response.use { resp ->
-                        if (resp.isSuccessful) {
-                            val body = resp.body?.string().orEmpty()
-                            val parsed = parseResponse(body, variant)
-                            if (!parsed.isNullOrBlank() && isValidTranslation(text, parsed, dst)) {
-                                ch.trySend(parsed)
-                            }
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                } finally {
-                    if (completed.incrementAndGet() == total) {
-                        try { ch.close() } catch (_: Exception) {}
-                    }
-                }
-            }
-            jobs.add(job)
-        }
-
-        val first = withTimeoutOrNull(GOOGLE_RACE_TIMEOUT_MS) {
-            try { ch.receive() } catch (_: Exception) { null }
-        }
-
-        for (c in calls) c.cancel()
-        for (j in jobs) j.cancel()
-        try { ch.close() } catch (_: Exception) {}
-        first
-    }
 
 private suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
     val call = this
@@ -314,7 +327,7 @@ fun translateSubtitleText(sourceText: String, cfg: LiveConfig): Result<String> {
     }
 
     for (variant in intArrayOf(3, 1, 2)) {
-        val c = requestGoogleTranslateSync(text, src, dst, variant, timeoutMs = 2500)
+        val c = requestGoogleTranslateSync(text, src, dst, variant, timeoutMs = 1500)
         if (!c.isNullOrBlank() && isValidTranslation(text, c, dst)) {
             googleCache.put(key, c)
             diskCache?.put(key, c)
@@ -364,16 +377,16 @@ private fun requestGoogleTranslateSync(
     src: String,
     dst: String,
     variant: Int,
-    timeoutMs: Int = 1800
+    timeoutMs: Int = 1200
 ): String? {
     val url = buildGoogleUrl(text, src, dst, variant)
     val req = buildGoogleRequest(url)
-    val client = httpClient.newBuilder()
-        .connectTimeout(1500, TimeUnit.MILLISECONDS)
-        .readTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-        .callTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-        .build()
     return try {
+        val client = httpClient.newBuilder()
+            .connectTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val body = resp.body?.string().orEmpty()
@@ -626,16 +639,15 @@ private fun requestGoogleTranslateSync(
 
     companion object {
         private const val DEEPLX_ENDPOINT = "https://dplx.xi-xu.me/deepl"
-        private const val DEEPLX_WAIT_MS = 450L
-        private const val GOOGLE_RACE_TIMEOUT_MS = 1400L
+        private const val RACE_TIMEOUT_MS = 950L
 
         class HttpStatusException(val code: Int, message: String) : Exception(message)
 
         private val httpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
-                .connectTimeout(1500, TimeUnit.MILLISECONDS)
-                .readTimeout(2200, TimeUnit.MILLISECONDS)
-                .callTimeout(2800, TimeUnit.MILLISECONDS)
+                .connectTimeout(800, TimeUnit.MILLISECONDS)
+                .readTimeout(1200, TimeUnit.MILLISECONDS)
+                .callTimeout(1500, TimeUnit.MILLISECONDS)
                 .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
                 .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
                 .retryOnConnectionFailure(true)
@@ -644,9 +656,9 @@ private fun requestGoogleTranslateSync(
 
         private val deepLxClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
-                .connectTimeout(1100, TimeUnit.MILLISECONDS)
-                .readTimeout(1600, TimeUnit.MILLISECONDS)
-                .callTimeout(1900, TimeUnit.MILLISECONDS)
+                .connectTimeout(800, TimeUnit.MILLISECONDS)
+                .readTimeout(1200, TimeUnit.MILLISECONDS)
+                .callTimeout(1500, TimeUnit.MILLISECONDS)
                 .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
                 .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
                 .retryOnConnectionFailure(true)
