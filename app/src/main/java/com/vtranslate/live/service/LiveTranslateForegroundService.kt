@@ -230,6 +230,8 @@ class LiveTranslateForegroundService : Service() {
     val cfg = settingsRepo.loadConfig()
     cachedConfig = cfg
     geminiClient.clearContext()
+    geminiClient.warmUp()
+
     activeRequestId.set(0L)
     lastCommittedText.set("")
     lastCommitTime.set(0L)
@@ -337,13 +339,13 @@ private suspend fun runScreenOcrLoop() {
     try {
         while (serviceScope.isActive && LiveSessionStateBus.isRunning.value) {
             if (LiveSessionStateBus.isPaused.value) {
-                delay(50L)
+                delay(40L)
                 continue
             }
             val cfg = cachedConfig
             val image = reader.acquireLatestImage()
             if (image == null) {
-                delay(10L)
+                delay(8L)
                 continue
             }
             try {
@@ -359,8 +361,8 @@ private suspend fun runScreenOcrLoop() {
                 )
                 val diff = meanLumaDiff(prevLumaRef.get(), currLuma)
                 val now = System.currentTimeMillis()
-                if ((prevLumaRef.get() == null || diff >= 0.0035f) &&
-                    now - lastCaptureTime.get() >= 50L
+                if ((prevLumaRef.get() == null || diff >= 0.003f) &&
+                    now - lastCaptureTime.get() >= 30L
                 ) {
                     prevLumaRef.set(currLuma)
                     lastCaptureTime.set(now)
@@ -380,7 +382,7 @@ private suspend fun runScreenOcrLoop() {
             } finally {
                 image.close()
             }
-            delay(10L)
+            delay(8L)
         }
     } catch (e: CancellationException) {
         throw e
@@ -395,19 +397,15 @@ private suspend fun runScreenOcrLoop() {
 private suspend fun ocrWorkerLoop() {
     var currentLangKey = ""
     var recognizer: TextRecognizer? = null
-    var pendingCleaned = ""
-    var pendingSince = 0L
 
     try {
         while (serviceScope.isActive && LiveSessionStateBus.isRunning.value) {
             val bmp = latestFrame.getAndSet(null)
             if (bmp == null) {
-                delay(10L)
+                delay(8L)
                 continue
             }
             if (LiveSessionStateBus.isPaused.value) {
-                pendingCleaned = ""
-                pendingSince = 0L
                 if (!bmp.isRecycled) bmp.recycle()
                 delay(30L)
                 continue
@@ -427,67 +425,40 @@ private suspend fun ocrWorkerLoop() {
 
                 val rawText = extractSubtitleText(visionText, cfg.sourceLanguage)
                 val cleaned = NarrowContextEngine.cleanOcrText(rawText)
-
-                if (cleaned.isBlank()) {
-                    pendingCleaned = ""
-                    pendingSince = 0L
-                    continue
-                }
+                if (cleaned.isBlank()) continue
 
                 val now = System.currentTimeMillis()
                 val lastCommitted = lastCommittedText.get()
 
-                if (cleaned == lastCommitted && !lastCommitFailed.get() && now - lastCommitTime.get() < 1500L) {
-                    pendingCleaned = ""
-                    pendingSince = 0L
+                if (cleaned == lastCommitted && !lastCommitFailed.get() && now - lastCommitTime.get() < 1200L) {
                     continue
                 }
 
-                if (pendingCleaned.isEmpty() ||
-                    cleaned == pendingCleaned ||
-                    similarity(cleaned, pendingCleaned) >= 0.9f
-                ) {
-                    if (pendingCleaned.isEmpty()) {
-                        pendingCleaned = cleaned
-                        pendingSince = now
-                    } else if (cleaned.length >= pendingCleaned.length) {
-                        pendingCleaned = cleaned
-                    }
+                // Commit ngay frame đầu tiên nếu chuỗi hợp lệ -> giảm ~150-200ms
+                if (shouldCommitNewSubtitle(cleaned)) {
+                    lastCommittedText.set(cleaned)
+                    lastCommitTime.set(now)
+                    lastCommitFailed.set(false)
 
-                    if (now - pendingSince >= 90L) {
-                        val candidate = pendingCleaned
-                        pendingCleaned = ""
-                        pendingSince = 0L
-
-                        if (shouldCommitNewSubtitle(candidate)) {
-                            lastCommittedText.set(candidate)
-                            lastCommitTime.set(now)
-                            lastCommitFailed.set(false)
-
-                            val cached = geminiClient.peekCache(candidate, cfg)
-                            if (cached != null) {
-                                activeRequestId.incrementAndGet()
-                                translationJob?.cancel()
-                                translationJob = null
-                                val elapsed = (System.currentTimeMillis() - sessionStartEpochMs).coerceAtLeast(0L)
-                                LiveSessionStateBus.publishCue(candidate, cached, elapsed)
-                                overlayController.updateSubtitles(candidate, cached)
-                                if (cfg.enableTtsDubbing && !LiveSessionStateBus.isPaused.value) {
-                                    ttsSpeaker.enqueueSpeech(cached, cfg.targetLanguage)
-                                }
-                            } else {
-                                val myId = activeRequestId.incrementAndGet()
-                                overlayController.updateSubtitles(candidate, "…")
-                                translationJob?.cancel()
-                                translationJob = serviceScope.launch(Dispatchers.IO) {
-                                    translateAndDisplay(candidate, myId)
-                                }
-                            }
+                    val cached = geminiClient.peekCache(cleaned, cfg)
+                    if (cached != null) {
+                        activeRequestId.incrementAndGet()
+                        translationJob?.cancel()
+                        translationJob = null
+                        val elapsed = (System.currentTimeMillis() - sessionStartEpochMs).coerceAtLeast(0L)
+                        LiveSessionStateBus.publishCue(cleaned, cached, elapsed)
+                        overlayController.updateSubtitles(cleaned, cached)
+                        if (cfg.enableTtsDubbing && !LiveSessionStateBus.isPaused.value) {
+                            ttsSpeaker.enqueueSpeech(cached, cfg.targetLanguage)
+                        }
+                    } else {
+                        val myId = activeRequestId.incrementAndGet()
+                        overlayController.updateSubtitles(cleaned, "…")
+                        translationJob?.cancel()
+                        translationJob = serviceScope.launch(Dispatchers.IO) {
+                            translateAndDisplay(cleaned, myId)
                         }
                     }
-                } else {
-                    pendingCleaned = cleaned
-                    pendingSince = now
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -505,26 +476,13 @@ private suspend fun ocrWorkerLoop() {
 private suspend fun translateAndDisplay(text: String, myId: Long) {
     if (myId != activeRequestId.get()) return
     val cfg = cachedConfig
-    var raw = geminiClient.translateFast(text, cfg).getOrNull()
+    val res = geminiClient.translateFast(text, cfg)
     if (myId != activeRequestId.get() || LiveSessionStateBus.isPaused.value) return
 
-    if (raw.isNullOrBlank()) {
-        delay(300L)
-        if (myId != activeRequestId.get() || LiveSessionStateBus.isPaused.value) return
-        raw = geminiClient.translateFast(text, cfg).getOrNull()
-    }
-    if (myId != activeRequestId.get() || LiveSessionStateBus.isPaused.value) return
-
-    if (raw.isNullOrBlank()) {
-        val sync = geminiClient.translateSubtitleText(text, cfg).getOrNull()
-        if (myId != activeRequestId.get() || LiveSessionStateBus.isPaused.value) return
-        raw = sync
-    }
-    if (myId != activeRequestId.get()) return
-
+    val raw = res.getOrNull()
     if (raw.isNullOrBlank()) {
         lastCommitFailed.set(true)
-        overlayController.updateSubtitles(text, "[Đang thử lại...]")
+        overlayController.updateSubtitles(text, text)
         return
     }
 
@@ -543,7 +501,7 @@ private fun shouldCommitNewSubtitle(text: String): Boolean {
     val last = lastCommittedText.get()
     val now = System.currentTimeMillis()
     if (text == last) {
-        return lastCommitFailed.get() && (now - lastCommitTime.get() >= 1800L)
+        return lastCommitFailed.get() && (now - lastCommitTime.get() >= 1200L)
     }
     if (last.isEmpty()) return true
 
@@ -552,8 +510,8 @@ private fun shouldCommitNewSubtitle(text: String): Boolean {
     if (last.contains(text) && text.length < last.length) return false
 
     val sim = similarity(last, text)
-    if (sim >= 0.85f && delta < 600L) return false
-    if (sim >= 0.65f && delta < 200L) return false
+    if (sim >= 0.82f && delta < 500L) return false
+    if (sim >= 0.60f && delta < 150L) return false
     return true
 }
     private fun similarity(a: String, b: String): Float {
@@ -606,10 +564,11 @@ private fun shouldCommitNewSubtitle(text: String): Boolean {
     }
 
     private fun prepareBitmapForOcr(src: Bitmap): Bitmap {
-        val maxW = 960
+        // Hạ max xuống 560px để ML Kit xử lý nhanh gấp đôi, vẫn đủ nét cho 1 dòng phụ đề
+        val maxW = 560
         if (src.width <= maxW) return src
         val scale = maxW.toFloat() / src.width.toFloat()
-        val targetH = (src.height * scale).toInt().coerceAtLeast(24)
+        val targetH = (src.height * scale).toInt().coerceAtLeast(20)
         return Bitmap.createScaledBitmap(src, maxW, targetH, true)
     }
 
@@ -628,8 +587,8 @@ private fun shouldCommitNewSubtitle(text: String): Boolean {
         val h = ((region.bottomPct - region.topPct).coerceIn(0.05f, 1f) * imageHeight).toInt()
             .coerceAtMost(imageHeight - y).coerceAtLeast(24)
 
-        val gridW = 32
-        val gridH = 12
+        val gridW = 24
+        val gridH = 8
         val out = ByteArray(gridW * gridH)
         val cap = buffer.capacity()
         for (gy in 0 until gridH) {
